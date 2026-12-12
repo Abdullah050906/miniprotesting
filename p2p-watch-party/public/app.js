@@ -19,11 +19,11 @@
         BACKPRESSURE_HIGH_WATERMARK: 1024 * 1024, // 1 MB
         BACKPRESSURE_LOW_WATERMARK: 256 * 1024, // 256 KB
         MAX_INFLIGHT_PER_PEER: 12,
-        PREFETCH_LOOKAHEAD_CHUNKS: 32, // 2 MB sequential lookahead ahead of player cursor
-        REQUEST_TIMEOUT_MS: 4000,
+        PREFETCH_LOOKAHEAD_CHUNKS: 96, // 6 MB sequential lookahead ahead of player cursor
+        REQUEST_TIMEOUT_MS: 3000,
         DEADBAND_THRESHOLD_S: 0.030, // 30 ms deadband
-        HARD_SEEK_THRESHOLD_S: 1.000, // 1000 ms threshold for hard seek
-        MAX_RATE_DEVIATION: 0.08, // ±8% safe stretching limit (0.92x to 1.08x)
+        HARD_SEEK_THRESHOLD_S: 4.000, // 4000 ms threshold for hard seek (prefer smooth rate stretching below 4s)
+        MAX_RATE_DEVIATION: 0.15, // ±15% smooth rate stretching limit (0.85x to 1.15x)
         ICE_SERVERS: {
             iceServers: [
                 { urls: 'stun:stun.l.google.com:19302' },
@@ -363,11 +363,38 @@
             if (pc.iceConnectionState === 'disconnected') {
                 peerRecord.connectionType = 'Reconnecting';
                 updatePeerDiagnosticsTable();
-            } else if (pc.iceConnectionState === 'failed' && socket.readyState === WebSocket.OPEN) {
-                if (isInitiator) pc.restartIce();
-                else socket.send(JSON.stringify({ target: peerId, payload: { restartIce: true } }));
+                if (!peerRecord.disconnectTimer) {
+                    peerRecord.disconnectTimer = setTimeout(() => {
+                        peerRecord.disconnectTimer = null;
+                        if (swarmPeers.get(peerId) === peerRecord &&
+                            (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed')) {
+                            schedulePeerReconnect(peerId);
+                        }
+                    }, 4000);
+                }
+            } else if (pc.iceConnectionState === 'failed') {
+                peerRecord.connectionType = 'Reconnecting';
+                updatePeerDiagnosticsTable();
+                schedulePeerReconnect(peerId);
             } else if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+                if (peerRecord.disconnectTimer) {
+                    clearTimeout(peerRecord.disconnectTimer);
+                    peerRecord.disconnectTimer = null;
+                }
+                if (peerRecord.reconnectTimer) {
+                    clearTimeout(peerRecord.reconnectTimer);
+                    peerRecord.reconnectTimer = null;
+                }
                 detectConnectionType(peerRecord);
+            }
+        };
+
+        pc.onconnectionstatechange = () => {
+            if (swarmPeers.get(peerId) !== peerRecord) return;
+            if (pc.connectionState === 'failed') {
+                peerRecord.connectionType = 'Reconnecting';
+                updatePeerDiagnosticsTable();
+                schedulePeerReconnect(peerId);
             }
         };
 
@@ -411,10 +438,61 @@
         return peerRecord;
     }
 
+    function schedulePeerReconnect(peerId) {
+        const peerRecord = swarmPeers.get(peerId);
+        if (!peerRecord || peerRecord.reconnectTimer) return;
+        peerRecord.reconnectTimer = setTimeout(() => {
+            peerRecord.reconnectTimer = null;
+            const current = swarmPeers.get(peerId);
+            if (!current) return;
+            const isHealthy = current.bulkChannel?.readyState === 'open' &&
+                (current.pc.iceConnectionState === 'connected' || current.pc.iceConnectionState === 'completed');
+            if (isHealthy) return;
+            rebuildPeerConnection(peerId);
+        }, 2000);
+    }
+
+    function rebuildPeerConnection(peerId) {
+        const oldRecord = swarmPeers.get(peerId);
+        if (!oldRecord) return;
+        const { role, displayName, bytesSent, bytesReceived, chunksSeeded, hasChunks } = oldRecord;
+
+        for (const [chunkIndex] of oldRecord.inflight) {
+            if (!myChunks.has(chunkIndex)) urgentChunkRequests.add(chunkIndex);
+        }
+        if (oldRecord.disconnectTimer) clearTimeout(oldRecord.disconnectTimer);
+        if (oldRecord.reconnectTimer) clearTimeout(oldRecord.reconnectTimer);
+        try {
+            if (oldRecord.syncChannel) oldRecord.syncChannel.close();
+            if (oldRecord.bulkChannel) oldRecord.bulkChannel.close();
+            oldRecord.pc.close();
+        } catch (e) {}
+
+        const isInitiator = myId < peerId;
+        const freshRecord = createPeerConnection(peerId, role, displayName, isInitiator);
+        freshRecord.bytesSent = bytesSent;
+        freshRecord.bytesReceived = bytesReceived;
+        freshRecord.chunksSeeded = chunksSeeded;
+        freshRecord.hasChunks = hasChunks;
+        freshRecord.connectionType = 'Reconnecting';
+        updatePeerDiagnosticsTable();
+
+        if (!isInitiator && socket && socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ target: peerId, payload: { reconnect: true } }));
+        }
+    }
+
     async function handleSignal(fromPeerId, payload) {
         let peerRecord = swarmPeers.get(fromPeerId);
         if (!peerRecord) {
             peerRecord = createPeerConnection(fromPeerId, 'peer', fromPeerId, false);
+        }
+
+        if (payload.reconnect) {
+            if (myId < fromPeerId) {
+                rebuildPeerConnection(fromPeerId);
+            }
+            return;
         }
 
         const pc = peerRecord.pc;
@@ -642,6 +720,7 @@
             peerRecord.connectionType = 'Reconnecting';
             updatePeerDiagnosticsTable();
             scheduleSwarmTick();
+            schedulePeerReconnect(peerRecord.peerId);
         };
     }
 
@@ -750,7 +829,7 @@
             for (const [chunkIdx, reqTime] of peer.inflight) {
                 if (now >= reqTime) {
                     const delay = retries.get(chunkIdx)?.delay || CONFIG.REQUEST_TIMEOUT_MS;
-                    retries.set(chunkIdx, { peer, delay: Math.min(delay * 2, 60000) });
+                    retries.set(chunkIdx, { peer, delay: Math.min(delay * 2, 8000) });
                     peer.inflight.delete(chunkIdx);
                     if (!myChunks.has(chunkIdx)) {
                         urgentChunkRequests.add(chunkIdx);
@@ -790,7 +869,8 @@
 
         // Sort strategy:
         // A) Urgent chunks (near current playback / Range header) in strict ascending byte order
-        // B) Rarest-First chunks (lowest peerCount > 0) in background to maximize swarm distribution
+        // B) Rarest-First chunks (lowest peerCount > 0) with random tie-breaker so guests diversify & seed to each other
+        const tieBreaker = new Map();
         missingChunks.sort((a, b) => {
             const aUrgent = urgentChunkRequests.has(a);
             const bUrgent = urgentChunkRequests.has(b);
@@ -800,7 +880,13 @@
 
             const rarityA = rarityMap.get(a) || 999;
             const rarityB = rarityMap.get(b) || 999;
-            return rarityA - rarityB;
+            if (rarityA !== rarityB) return rarityA - rarityB;
+
+            let randA = tieBreaker.get(a);
+            if (randA === undefined) { randA = Math.random(); tieBreaker.set(a, randA); }
+            let randB = tieBreaker.get(b);
+            if (randB === undefined) { randB = Math.random(); tieBreaker.set(b, randB); }
+            return randA - randB;
         });
 
         // 3. Dispatch requests to capable peers within bounded concurrency
@@ -1010,6 +1096,32 @@
         }
     }
 
+    function isTimeBuffered(videoEl, targetTime) {
+        const buffered = videoEl.buffered;
+        for (let i = 0; i < buffered.length; i++) {
+            if (targetTime >= buffered.start(i) && targetTime <= buffered.end(i) - 0.5) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function prioritizeChunksAroundTime(targetTime) {
+        const duration = elements.videoElement.duration;
+        if (!duration || !totalChunksExpected || !Number.isFinite(duration)) return;
+        const ratio = Math.min(1, Math.max(0, targetTime / duration));
+        const startIdx = Math.floor(ratio * totalChunksExpected);
+        const endIdx = Math.min(totalChunksExpected - 1, startIdx + CONFIG.PREFETCH_LOOKAHEAD_CHUNKS);
+        let added = false;
+        for (let i = startIdx; i <= endIdx; i++) {
+            if (!myChunks.has(i) && !urgentChunkRequests.has(i)) {
+                urgentChunkRequests.add(i);
+                added = true;
+            }
+        }
+        if (added) scheduleSwarmTick();
+    }
+
     // --- Predictive Rate-Stretching Controller (Adaptive Media Playout) ---
     function handleSyncBeacon(beacon) {
         if (isHost) return; // Follower-only logic
@@ -1034,25 +1146,41 @@
         if (beacon.state === 'paused' && !elements.videoElement.paused) {
             elements.videoElement.pause();
             elements.videoElement.currentTime = projectedHostTime;
+            updateTelemetryUI();
             return;
         } else if (beacon.state === 'playing' && elements.videoElement.paused) {
             if (elements.videoElement.readyState >= 3 && enablePlayback.classList.contains('hidden')) playAsGuest();
+            syncStateStatus = elements.videoElement.readyState < 3 ? 'Buffering' : 'Starting';
+            updateTelemetryUI();
             return;
         }
 
         if (elements.videoElement.seeking || elements.videoElement.readyState < 3) {
+            currentPlayoutRate = 1.0;
+            elements.videoElement.playbackRate = 1.0;
             syncStateStatus = 'Buffering';
             updateTelemetryUI();
             return;
         }
 
-        // 1. Zone A: Large Drift or Major Seek (> 1000 ms) -> Hard Seek
+        // 1. Zone A: Large Drift or Major Seek (> HARD_SEEK_THRESHOLD_S)
+        // Only hard seek if target position is actually buffered; otherwise pre-fetch target & catch up smoothly.
         if (absSkewSec > CONFIG.HARD_SEEK_THRESHOLD_S) {
-            elements.videoElement.currentTime = projectedHostTime;
-            elements.videoElement.playbackRate = 1.0;
-            currentPlayoutRate = 1.0;
-            hardSeekCount++;
-            syncStateStatus = 'Hard Seek Reset';
+            if (isTimeBuffered(elements.videoElement, projectedHostTime)) {
+                elements.videoElement.currentTime = projectedHostTime;
+                elements.videoElement.playbackRate = 1.0;
+                currentPlayoutRate = 1.0;
+                hardSeekCount++;
+                syncStateStatus = 'Hard Seek Reset';
+            } else {
+                prioritizeChunksAroundTime(projectedHostTime);
+                const catchUpRate = skewSec < 0 ? (1.0 + CONFIG.MAX_RATE_DEVIATION) : (1.0 - CONFIG.MAX_RATE_DEVIATION);
+                currentPlayoutRate = parseFloat(catchUpRate.toFixed(3));
+                elements.videoElement.playbackRate = currentPlayoutRate;
+                syncStateStatus = skewSec < 0
+                    ? `Catching Up (+${(CONFIG.MAX_RATE_DEVIATION * 100).toFixed(0)}%)`
+                    : `Slowing Down (-${(CONFIG.MAX_RATE_DEVIATION * 100).toFixed(0)}%)`;
+            }
         }
         // 2. Zone B: Deadband / Near Perfect Sync (<= 30 ms) -> Natural 1.0x Rate
         else if (absSkewSec <= CONFIG.DEADBAND_THRESHOLD_S) {
@@ -1060,11 +1188,8 @@
             currentPlayoutRate = 1.0;
             syncStateStatus = 'In Sync (Locked)';
         }
-        // 3. Zone C: Smooth Proportional Playout Rate Stretching (30 ms to 1000 ms)
+        // 3. Zone C: Smooth Proportional Playout Rate Stretching (30 ms to HARD_SEEK_THRESHOLD_S)
         else {
-            // Proportional gain: smoothly scale speed adjustment within safe ±8%
-            // lag (skew < 0) => speed up (1.02x to 1.08x)
-            // lead (skew > 0) => slow down (0.92x to 0.98x)
             const adjustment = Math.min(CONFIG.MAX_RATE_DEVIATION, Math.max(0.015, (absSkewSec / CONFIG.HARD_SEEK_THRESHOLD_S) * CONFIG.MAX_RATE_DEVIATION));
 
             if (skewSec < 0) {
