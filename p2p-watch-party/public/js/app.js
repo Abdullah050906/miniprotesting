@@ -10,6 +10,17 @@
  * - Research Benchmark Telemetry Logging & CSV Export
  */
 
+import { computeAdler32 } from './chunk-integrity.js';
+import { ChunkStore } from './chunk-store.js';
+import { createInviteDialog } from './room-invite.js';
+import { SignalingClient } from './signaling-client.js';
+import { createIceServersConfig, createPeerRecord, isPeerHealthy } from './peer-manager.js';
+import { ChunkScheduler } from './chunk-scheduler.js';
+import { projectHostTime, canApplyMediaState } from './media-player.js';
+import { SyncController } from './sync-controller.js';
+import { TelemetryStore } from './telemetry.js';
+import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
+
 (() => {
     // --- Global State & Configuration ---
     const CONFIG = {
@@ -24,35 +35,29 @@
         DEADBAND_THRESHOLD_S: 0.030, // 30 ms deadband
         HARD_SEEK_THRESHOLD_S: 4.000, // 4000 ms threshold for hard seek (prefer smooth rate stretching below 4s)
         MAX_RATE_DEVIATION: 0.15, // ±15% smooth rate stretching limit (0.85x to 1.15x)
-        ICE_SERVERS: {
-            iceServers: [
-                { urls: 'stun:stun.l.google.com:19302' },
-                { urls: 'stun:global.stun.twilio.com:3478' },
-                {
-                    urls: 'turn:openrelay.metered.ca:80',
-                    username: 'openrelayproject',
-                    credential: 'openrelayproject'
-                }
-            ]
-        }
+        ICE_SERVERS: createIceServersConfig()
     };
-
-    // Fast Checksum (Adler-32) for chunk verification
-    function computeAdler32(arrayBuffer) {
-        let a = 1, b = 0;
-        const MOD = 65521;
-        const bytes = new Uint8Array(arrayBuffer);
-        for (let i = 0; i < bytes.length; i++) {
-            a = (a + bytes[i]) % MOD;
-            b = (b + a) % MOD;
-        }
-        return ((b << 16) | a) >>> 0;
-    }
 
     // --- State Variables ---
     let myId = null;
     let myRoomId = null;
     let isHost = false;
+    let hostId = null;
+    let membership = null;
+    let leavingRoom = false;
+    try { membership = JSON.parse(sessionStorage.getItem('roomMembership')); }
+    catch { sessionStorage.removeItem('roomMembership'); }
+    const params = new URLSearchParams(location.search);
+    if (params.has('room') && params.get('room').trim().toLowerCase() !== membership?.roomId) membership = null;
+    function authority(id) {
+        hostId = id;
+        isHost = Boolean(myId && myId === id);
+        elements.hostControls.classList.toggle('hidden', !isHost);
+    }
+    function forgetMembership() {
+        membership = null;
+        sessionStorage.removeItem('roomMembership');
+    }
     let localDisplayName = '';
 
     // NTP Clock State
@@ -64,8 +69,7 @@
     let hostFile = null; // Host File handle for zero-copy on-demand chunk slicing
     let fileMetadata = null; // { name, size, totalChunks, type }
     let totalChunksExpected = 0;
-    const fileChunks = new Map(); // chunkIndex -> ArrayBuffer
-    const myChunks = new Set(); // Set of owned chunk indices
+    const chunkStore = new ChunkStore();
     let urgentChunkRequests = new Set(); // Chunks prioritized by video player range requests
 
     // Peer Swarm Map: peerId -> PeerRecord
@@ -79,7 +83,13 @@
     const swarmPeers = new Map();
 
     // Research Evaluation & Telemetry Log
-    const telemetryLog = [];
+    const telemetryStore = new TelemetryStore(5000);
+    const chunkScheduler = new ChunkScheduler();
+    const syncController = new SyncController({
+        deadbandThresholdS: CONFIG.DEADBAND_THRESHOLD_S,
+        hardSeekThresholdS: CONFIG.HARD_SEEK_THRESHOLD_S,
+        maxRateDeviation: CONFIG.MAX_RATE_DEVIATION
+    });
     let hardSeekCount = 0;
     let lastSkewMs = 0;
     let currentPlayoutRate = 1.0;
@@ -128,7 +138,7 @@
         navigator.serviceWorker.addEventListener('message', (event) => {
             const data = event.data;
             if (data?.type === 'READ_PIECE' && event.ports[0]) {
-                const chunk = fileChunks.get(data.index);
+                const chunk = chunkStore.get(data.index);
                 event.ports[0].postMessage(chunk || null);
                 event.ports[0].close();
 
@@ -137,7 +147,7 @@
                     const lookaheadEnd = Math.min(totalChunksExpected - 1, data.index + CONFIG.PREFETCH_LOOKAHEAD_CHUNKS);
                     let addedUrgent = false;
                     for (let i = data.index; i <= lookaheadEnd; i++) {
-                        if (!myChunks.has(i) && !urgentChunkRequests.has(i)) {
+                        if (!chunkStore.has(i) && !urgentChunkRequests.has(i)) {
                             urgentChunkRequests.add(i);
                             addedUrgent = true;
                         }
@@ -150,7 +160,7 @@
             }
             if (data && data.type === 'PRIORITIZE_RANGE') {
                 for (let i = data.startChunk; i <= data.endChunk; i++) {
-                    if (!myChunks.has(i)) {
+                    if (!chunkStore.has(i)) {
                         urgentChunkRequests.add(i);
                     }
                 }
@@ -168,52 +178,50 @@
         }
     }
 
+    const inviteDialog = createInviteDialog(document.getElementById('shareDialog'));
+
     // --- WebSocket Signaling & NTP Setup (with auto-reconnect) ---
     const wsProtocol = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
-    let socket = null;
     let ntpIntervalId = null;
-    let wsReconnectAttempts = 0;
-
-    function connectSignaling() {
-        socket = new WebSocket(`${wsProtocol}${window.location.host}`);
-
-        socket.onopen = () => {
+    const socket = new SignalingClient(`${wsProtocol}${window.location.host}`, {
+        onOpen: () => {
             console.log('[Signaling] Connected to room signaling server.');
-            wsReconnectAttempts = 0;
             runNtpSync();
             if (!ntpIntervalId) {
                 ntpIntervalId = setInterval(runNtpSync, CONFIG.NTP_INTERVAL_MS);
             }
-        };
-
-        socket.onclose = () => {
-            const backoffMs = Math.min(10000, 1000 * Math.pow(2, wsReconnectAttempts));
-            wsReconnectAttempts++;
+        },
+        onClose: (backoffMs) => {
+            inviteDialog.disconnected();
+            elements.copyRoomBtn.disabled = true;
+            if (leavingRoom) return location.replace(location.pathname);
+            elements.hostBtn.disabled = elements.guestBtn.disabled = true;
+            document.getElementById('roomError').textContent = backoffMs
+                ? 'Waiting for the room server to reconnect...'
+                : 'Room server unavailable. Reload to try again.';
+            authority(null);
+            elements.roomDisplay.textContent = backoffMs ? 'Reconnecting...' : 'Disconnected. Reload to rejoin.';
             console.warn(`[Signaling] Disconnected. Reconnecting in ${backoffMs}ms...`);
-            setTimeout(connectSignaling, backoffMs);
-        };
-
-        socket.onmessage = async (event) => {
-            let msg;
-            try {
-                msg = JSON.parse(event.data);
-            } catch (e) {
-                return;
-            }
-
+        },
+        onMessage: async (msg) => {
             switch (msg.type) {
                 case 'WELCOME':
+                    if (msg.protocolVersion !== 1) {
+                        elements.hostBtn.disabled = elements.guestBtn.disabled = true;
+                        document.getElementById('roomError').textContent =
+                            'This room server is incompatible. Restart the project server with npm start, then reload this page.';
+                        return;
+                    }
+                    elements.hostBtn.disabled = elements.guestBtn.disabled = false;
+                    document.getElementById('roomError').textContent =
+                        roomErrorMessage(sessionStorage.getItem('admissionError') || '');
+                    sessionStorage.removeItem('admissionError');
+                    if (myId && myId !== msg.clientId) {
+                        for (const peerId of swarmPeers.keys()) handlePeerDeparture(peerId);
+                    }
                     myId = msg.clientId;
                     if (elements.myIdDisplay) elements.myIdDisplay.innerText = myId;
-                    // Rejoin room automatically if we reconnected after a drop
-                    if (myRoomId) {
-                        socket.send(JSON.stringify({
-                            type: 'JOIN_ROOM',
-                            roomId: myRoomId,
-                            role: isHost ? 'host' : 'guest',
-                            displayName: localDisplayName || (isHost ? 'Host' : 'Guest')
-                        }));
-                    }
+                    if (membership) socket.send({ type: 'JOIN_ROOM', version: 1, ...membership });
                     break;
 
                 case 'NTP_PONG':
@@ -222,14 +230,33 @@
 
                 case 'JOINED_ROOM':
                     myRoomId = msg.roomId;
-                    isHost = msg.isHost;
-                    if (elements.roomDisplay) elements.roomDisplay.innerText = `Room: ${myRoomId} (${isHost ? 'Host' : 'Guest'})`;
-                    if (isHost && elements.hostControls) {
-                        elements.hostControls.classList.remove('hidden');
+                    localDisplayName = localDisplayName || membership?.displayName || 'Guest';
+                    membership = { roomId: myRoomId, displayName: localDisplayName, resumeToken: msg.resumeToken };
+                    sessionStorage.setItem('roomMembership', JSON.stringify(membership));
+                    authority(msg.hostId);
+                    elements.roomDisplay.textContent = 'Room: ' + myRoomId + (isHost ? ' (Host)' : ' (Guest)');
+                    elements.roomSetupModal.classList.add('hidden');
+                    elements.copyRoomBtn.disabled = false;
+                    document.getElementById('leaveRoomBtn').disabled = false;
+                    break;
+                case 'LEFT_ROOM':
+                    forgetMembership();
+                    location.replace(location.pathname);
+                    break;
+                case 'INVITE':
+                    if (msg.roomId === myRoomId) inviteDialog.receive(msg);
+                    break;
+                case 'PROTOCOL_ERROR':
+                    document.getElementById('roomError').textContent = roomErrorMessage(msg.code);
+                    if (['UNKNOWN_ROOM', 'INVALID_RESUME', 'ROOM_FULL'].includes(msg.code) && membership) {
+                        sessionStorage.setItem('admissionError', msg.code);
+                        forgetMembership();
+                        location.reload();
                     }
                     break;
-
                 case 'ROOM_PEERS':
+                    authority(msg.hostId);
+                    if (!hostId) elements.roomDisplay.textContent = 'Room: ' + myRoomId + ' (No active host)';
                     handleRoomPeers(msg.peers, msg.hostId);
                     break;
 
@@ -242,7 +269,8 @@
                     break;
 
                 case 'HOST_CHANGED':
-                    if (msg.newHostId === myId) {
+                    authority(msg.newHostId);
+                    if (isHost) {
                         isHost = true;
                         if (elements.hostControls) elements.hostControls.classList.remove('hidden');
                         if (elements.roomDisplay) elements.roomDisplay.innerText = `Room: ${myRoomId} (Host - Promoted)`;
@@ -254,10 +282,9 @@
                     addChatMessage(msg.sender, msg.text);
                     break;
             }
-        };
-    }
-
-    connectSignaling();
+        }
+    });
+    socket.connect();
 
     // --- High-Precision NTP Clock Alignment ---
     function runNtpSync() {
@@ -326,24 +353,8 @@
 
     function createPeerConnection(peerId, role, displayName, isInitiator) {
         const pc = new RTCPeerConnection(CONFIG.ICE_SERVERS);
-        const peerRecord = {
-            peerId,
-            pc,
-            role,
-            displayName: displayName || peerId,
-            syncChannel: null,
-            bulkChannel: null,
-            connectionType: 'Checking...',
-            hasChunks: new Set(),
-            pendingCandidates: [],
-            inflight: new Map(), // chunkIndex -> retry deadline
-            bytesSent: 0,
-            bytesReceived: 0,
-            chunksSeeded: 0,
-            queuedPieces: new Set(),
-            sendQueue: [],
-            isBackpressured: false
-        };
+        const peerRecord = createPeerRecord(peerId, role, displayName);
+        peerRecord.pc = pc;
 
         swarmPeers.set(peerId, peerRecord);
 
@@ -351,7 +362,7 @@
         pc.onicecandidate = (event) => {
             if (event.candidate && socket.readyState === WebSocket.OPEN) {
                 socket.send(JSON.stringify({
-                    target: peerId,
+                    type: 'SIGNAL', version: 1, roomId: myRoomId, target: peerId,
                     payload: { ice: event.candidate }
                 }));
             }
@@ -417,7 +428,7 @@
                 try {
                     await pc.setLocalDescription(await pc.createOffer());
                     if (socket.readyState === WebSocket.OPEN && swarmPeers.get(peerId) === peerRecord) {
-                        socket.send(JSON.stringify({ target: peerId, payload: { offer: pc.localDescription } }));
+                        socket.send(JSON.stringify({ type: 'SIGNAL', version: 1, roomId: myRoomId, target: peerId, payload: { offer: pc.localDescription } }));
                     }
                 } catch (error) {
                     if (pc.signalingState !== 'closed') console.error('[Offer Error]', error);
@@ -445,8 +456,7 @@
             peerRecord.reconnectTimer = null;
             const current = swarmPeers.get(peerId);
             if (!current) return;
-            const isHealthy = current.bulkChannel?.readyState === 'open' &&
-                (current.pc.iceConnectionState === 'connected' || current.pc.iceConnectionState === 'completed');
+            const isHealthy = isPeerHealthy(current);
             if (isHealthy) return;
             rebuildPeerConnection(peerId);
         }, 2000);
@@ -458,7 +468,7 @@
         const { role, displayName, bytesSent, bytesReceived, chunksSeeded, hasChunks } = oldRecord;
 
         for (const [chunkIndex] of oldRecord.inflight) {
-            if (!myChunks.has(chunkIndex)) urgentChunkRequests.add(chunkIndex);
+            if (!chunkStore.has(chunkIndex)) urgentChunkRequests.add(chunkIndex);
         }
         if (oldRecord.disconnectTimer) clearTimeout(oldRecord.disconnectTimer);
         if (oldRecord.reconnectTimer) clearTimeout(oldRecord.reconnectTimer);
@@ -478,15 +488,13 @@
         updatePeerDiagnosticsTable();
 
         if (!isInitiator && socket && socket.readyState === WebSocket.OPEN) {
-            socket.send(JSON.stringify({ target: peerId, payload: { reconnect: true } }));
+            socket.send(JSON.stringify({ type: 'SIGNAL', version: 1, roomId: myRoomId, target: peerId, payload: { reconnect: true } }));
         }
     }
 
     async function handleSignal(fromPeerId, payload) {
-        let peerRecord = swarmPeers.get(fromPeerId);
-        if (!peerRecord) {
-            peerRecord = createPeerConnection(fromPeerId, 'peer', fromPeerId, false);
-        }
+        const peerRecord = swarmPeers.get(fromPeerId);
+        if (!peerRecord) return;
 
         if (payload.reconnect) {
             if (myId < fromPeerId) {
@@ -510,7 +518,7 @@
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
             if (socket && socket.readyState === WebSocket.OPEN) {
-                socket.send(JSON.stringify({ target: fromPeerId, payload: { answer: pc.localDescription } }));
+                socket.send(JSON.stringify({ type: 'SIGNAL', version: 1, roomId: myRoomId, target: fromPeerId, payload: { answer: pc.localDescription } }));
             }
         } else if (payload.answer) {
             if (pc.signalingState === 'have-local-offer') {
@@ -544,7 +552,7 @@
 
         // Reassign any pending inflight chunks requested from this departed peer
         for (const [chunkIndex] of peerRecord.inflight) {
-            if (!myChunks.has(chunkIndex)) {
+            if (!chunkStore.has(chunkIndex)) {
                 urgentChunkRequests.add(chunkIndex);
             }
         }
@@ -612,9 +620,9 @@
         channel.onmessage = (event) => {
             try {
                 const msg = JSON.parse(event.data);
-                if (msg.type === 'SYNC_BEACON') {
+                if (msg.type === 'SYNC_BEACON' && peerRecord.peerId === hostId) {
                     handleSyncBeacon(msg);
-                } else if (msg.type === 'PLAY_CONTROL') {
+                } else if (msg.type === 'PLAY_CONTROL' && peerRecord.peerId === hostId) {
                     handlePlayControl(msg);
                 } else if (msg.type === 'PEER_TELEMETRY') {
                     peerRecord.lastSkew = msg.skew;
@@ -686,9 +694,8 @@
                     }
 
                     // Store verified chunk
-                    if (!myChunks.has(chunkIndex)) {
-                        fileChunks.set(chunkIndex, event.data);
-                        myChunks.add(chunkIndex);
+                    if (!chunkStore.has(chunkIndex)) {
+                        chunkStore.add(chunkIndex, event.data);
                         retries.delete(chunkIndex);
                         for (const source of swarmPeers.values()) source.inflight.delete(chunkIndex);
                         urgentChunkRequests.delete(chunkIndex);
@@ -709,7 +716,7 @@
             // Do not delete the peer from swarmPeers here; keep them visible while reconnecting.
             // Actual room departures are handled by PEER_LEFT / ROOM_PEERS.
             for (const [chunkIndex] of peerRecord.inflight) {
-                if (!myChunks.has(chunkIndex)) {
+                if (!chunkStore.has(chunkIndex)) {
                     urgentChunkRequests.add(chunkIndex);
                 }
             }
@@ -778,8 +785,8 @@
     }
 
     async function serveChunkRequest(peerRecord, chunkIndex) {
-        if (!myChunks.has(chunkIndex)) return;
-        let chunk = fileChunks.get(chunkIndex);
+        if (!chunkStore.has(chunkIndex)) return;
+        let chunk = chunkStore.get(chunkIndex);
         if (!chunk && hostFile) {
             const start = chunkIndex * CONFIG.CHUNK_SIZE;
             const end = Math.min(hostFile.size, start + CONFIG.CHUNK_SIZE);
@@ -793,7 +800,7 @@
     function sendHaveChunksToPeer(peerRecord) {
         sendBulkMessage(peerRecord, {
             type: 'HAVE_CHUNKS',
-            chunks: Array.from(myChunks)
+            chunks: chunkStore.indices()
         });
     }
 
@@ -820,7 +827,7 @@
 
     setInterval(triggerSwarmScheduler, CONFIG.REQUEST_TIMEOUT_MS);
     function triggerSwarmScheduler() {
-        if (!totalChunksExpected || myChunks.size >= totalChunksExpected) return;
+        if (!totalChunksExpected || chunkStore.size >= totalChunksExpected) return;
 
         const now = performance.now();
 
@@ -831,7 +838,7 @@
                     const delay = retries.get(chunkIdx)?.delay || CONFIG.REQUEST_TIMEOUT_MS;
                     retries.set(chunkIdx, { peer, delay: Math.min(delay * 2, 8000) });
                     peer.inflight.delete(chunkIdx);
-                    if (!myChunks.has(chunkIdx)) {
+                    if (!chunkStore.has(chunkIdx)) {
                         urgentChunkRequests.add(chunkIdx);
                     }
                 }
@@ -849,11 +856,11 @@
         if (!hasCapacity) return;
 
         // 2. Compute Chunk Rarity across the swarm for missing chunks
-        const missingChunks = [];
+        let missingChunks = [];
         const rarityMap = new Map(); // chunkIndex -> count of peers possessing it
 
         for (let i = 0; i < totalChunksExpected; i++) {
-            if (!myChunks.has(i)) {
+            if (!chunkStore.has(i)) {
                 let peerCount = 0;
                 for (const [, peer] of swarmPeers) {
                     if (peer.hasChunks.has(i)) peerCount++;
@@ -870,24 +877,11 @@
         // Sort strategy:
         // A) Urgent chunks (near current playback / Range header) in strict ascending byte order
         // B) Rarest-First chunks (lowest peerCount > 0) with random tie-breaker so guests diversify & seed to each other
-        const tieBreaker = new Map();
-        missingChunks.sort((a, b) => {
-            const aUrgent = urgentChunkRequests.has(a);
-            const bUrgent = urgentChunkRequests.has(b);
-            if (aUrgent && !bUrgent) return -1;
-            if (!aUrgent && bUrgent) return 1;
-            if (aUrgent && bUrgent) return a - b;
-
-            const rarityA = rarityMap.get(a) || 999;
-            const rarityB = rarityMap.get(b) || 999;
-            if (rarityA !== rarityB) return rarityA - rarityB;
-
-            let randA = tieBreaker.get(a);
-            if (randA === undefined) { randA = Math.random(); tieBreaker.set(a, randA); }
-            let randB = tieBreaker.get(b);
-            if (randB === undefined) { randB = Math.random(); tieBreaker.set(b, randB); }
-            return randA - randB;
-        });
+        missingChunks = chunkScheduler.rankMissingChunks(
+            missingChunks,
+            urgentChunkRequests,
+            rarityMap
+        );
 
         // 3. Dispatch requests to capable peers within bounded concurrency
         for (const [, peer] of swarmPeers) {
@@ -962,11 +956,10 @@
     if (elements.videoFilePicker) {
         elements.videoFilePicker.onchange = async (e) => {
             const file = e.target.files[0];
-            if (!file) return;
+            if (!file || !isHost || !socket.send({ type: 'MEDIA_ACTIVE', version: 1, roomId: myRoomId })) return;
 
             hostFile = file;
-            fileChunks.clear();
-            myChunks.clear();
+            chunkStore.clear();
             urgentChunkRequests.clear();
 
             const totalChunks = Math.ceil(file.size / CONFIG.CHUNK_SIZE);
@@ -987,7 +980,7 @@
             });
 
             for (let i = 0; i < totalChunks; i++) {
-                myChunks.add(i);
+                chunkStore.addOwned(i);
             }
 
             if (elements.videoElement.src.startsWith('blob:')) URL.revokeObjectURL(elements.videoElement.src);
@@ -1105,7 +1098,7 @@
         const startIdx = Math.floor(ratio * totalChunksExpected);
         const endIdx = Math.min(totalChunksExpected - 1, startIdx + count);
         for (let i = startIdx; i <= endIdx; i++) {
-            if (!myChunks.has(i)) return false;
+            if (!chunkStore.has(i)) return false;
         }
         return true;
     }
@@ -1118,7 +1111,7 @@
         const endIdx = Math.min(totalChunksExpected - 1, startIdx + CONFIG.PREFETCH_LOOKAHEAD_CHUNKS);
         let added = false;
         for (let i = startIdx; i <= endIdx; i++) {
-            if (!myChunks.has(i) && !urgentChunkRequests.has(i)) {
+            if (!chunkStore.has(i) && !urgentChunkRequests.has(i)) {
                 urgentChunkRequests.add(i);
                 added = true;
             }
@@ -1131,14 +1124,12 @@
         if (isHost) return; // Follower-only logic
 
         const nowGlobal = getSynchronizedGlobalTime();
-        const rawTransitSec = (nowGlobal - beacon.globalTimestamp) / 1000;
-        const transitDelaySec = ntpSamples.length > 0 ? Math.min(2.0, Math.max(0, rawTransitSec)) : 0;
-
         // Project where the host video should be right now
-        let projectedHostTime = beacon.hostTime;
-        if (beacon.state === 'playing') {
-            projectedHostTime += transitDelaySec * beacon.playbackRate;
-        }
+        const projectedHostTime = projectHostTime(
+            beacon,
+            nowGlobal,
+            ntpSamples.length
+        );
 
         // Skew = Local Current Time - Host Target Time
         // Positive: local is running ahead of host
@@ -1160,7 +1151,7 @@
             return;
         }
 
-        if (elements.videoElement.seeking || elements.videoElement.readyState < 3) {
+        if (!canApplyMediaState(elements.videoElement.readyState, elements.videoElement.seeking)) {
             currentPlayoutRate = 1.0;
             elements.videoElement.playbackRate = 1.0;
             syncStateStatus = 'Buffering';
@@ -1169,7 +1160,7 @@
         }
 
         // 1. Zone A: Large Drift or Major Seek (> HARD_SEEK_THRESHOLD_S)
-        // Wait until chunks around target position are in myChunks before seeking, so we don't seek into unbuffered void.
+        // Wait until chunks around target position are in chunkStore before seeking, so we don't seek into unbuffered void.
         if (absSkewSec > CONFIG.HARD_SEEK_THRESHOLD_S) {
             if (areChunksReadyAroundTime(projectedHostTime, 8) && (Date.now() - lastHardSeekAt > 3000)) {
                 elements.videoElement.currentTime = projectedHostTime;
@@ -1180,8 +1171,8 @@
                 syncStateStatus = 'Hard Seek Reset';
             } else {
                 prioritizeChunksAroundTime(projectedHostTime);
-                const catchUpRate = skewSec < 0 ? (1.0 + CONFIG.MAX_RATE_DEVIATION) : (1.0 - CONFIG.MAX_RATE_DEVIATION);
-                currentPlayoutRate = parseFloat(catchUpRate.toFixed(3));
+                const correction = syncController.evaluate(skewSec);
+                currentPlayoutRate = parseFloat(correction.playbackRate.toFixed(3));
                 elements.videoElement.playbackRate = currentPlayoutRate;
                 syncStateStatus = skewSec < 0
                     ? `Catching Up (+${(CONFIG.MAX_RATE_DEVIATION * 100).toFixed(0)}%)`
@@ -1190,23 +1181,19 @@
         }
         // 2. Zone B: Deadband / Near Perfect Sync (<= 30 ms) -> Natural 1.0x Rate
         else if (absSkewSec <= CONFIG.DEADBAND_THRESHOLD_S) {
-            elements.videoElement.playbackRate = 1.0;
-            currentPlayoutRate = 1.0;
-            syncStateStatus = 'In Sync (Locked)';
+            const correction = syncController.evaluate(skewSec);
+            elements.videoElement.playbackRate = correction.playbackRate;
+            currentPlayoutRate = correction.playbackRate;
+            syncStateStatus = correction.status;
         }
         // 3. Zone C: Smooth Proportional Playout Rate Stretching (30 ms to HARD_SEEK_THRESHOLD_S)
         else {
-            const adjustment = Math.min(CONFIG.MAX_RATE_DEVIATION, Math.max(0.015, (absSkewSec / CONFIG.HARD_SEEK_THRESHOLD_S) * CONFIG.MAX_RATE_DEVIATION));
-
-            if (skewSec < 0) {
-                // Lagging: imperceptibly accelerate video
-                currentPlayoutRate = parseFloat((1.0 + adjustment).toFixed(3));
-                syncStateStatus = `Stretching (+${(adjustment * 100).toFixed(1)}%)`;
-            } else {
-                // Leading: imperceptibly decelerate video
-                currentPlayoutRate = parseFloat((1.0 - adjustment).toFixed(3));
-                syncStateStatus = `Compressing (-${(adjustment * 100).toFixed(1)}%)`;
-            }
+            const correction = syncController.evaluate(skewSec);
+            const adjustment = Math.abs(correction.playbackRate - 1.0);
+            currentPlayoutRate = parseFloat(correction.playbackRate.toFixed(3));
+            syncStateStatus = skewSec < 0
+                ? `Stretching (+${(adjustment * 100).toFixed(1)}%)`
+                : `Compressing (-${(adjustment * 100).toFixed(1)}%)`;
 
             elements.videoElement.playbackRate = currentPlayoutRate;
         }
@@ -1218,7 +1205,7 @@
 
     // --- Telemetry Logging & Research CSV Export ---
     function recordTelemetry(skewMs, rate, status) {
-        telemetryLog.push({
+        telemetryStore.add({
             timestamp: Date.now(),
             globalTime: getSynchronizedGlobalTime(),
             videoTime: elements.videoElement ? elements.videoElement.currentTime.toFixed(3) : 0,
@@ -1226,44 +1213,21 @@
             playbackRate: rate,
             syncStatus: status,
             hardSeeks: hardSeekCount,
-            chunksOwned: myChunks.size,
+            chunksOwned: chunkStore.size,
             totalChunks: totalChunksExpected,
             peersCount: swarmPeers.size,
             rttMs: ntpRtt,
             offsetMs: Math.round(ntpOffset)
         });
-
-        // Cap in-memory log length
-        if (telemetryLog.length > 5000) telemetryLog.shift();
     }
 
     function exportCsvMetrics() {
-        if (telemetryLog.length === 0) {
+        if (telemetryStore.entries.length === 0) {
             alert('No telemetry data collected yet. Start a session to record metrics.');
             return;
         }
 
-        const headers = ['Timestamp', 'GlobalTime', 'VideoTimeSec', 'SkewMs', 'PlaybackRate', 'SyncStatus', 'HardSeeks', 'ChunksOwned', 'TotalChunks', 'PeersCount', 'RttMs', 'OffsetMs'];
-        const csvRows = [headers.join(',')];
-
-        for (const entry of telemetryLog) {
-            csvRows.push([
-                entry.timestamp,
-                entry.globalTime,
-                entry.videoTime,
-                entry.skewMs,
-                entry.playbackRate,
-                `"${entry.syncStatus}"`,
-                entry.hardSeeks,
-                entry.chunksOwned,
-                entry.totalChunks,
-                entry.peersCount,
-                entry.rttMs,
-                entry.offsetMs
-            ].join(','));
-        }
-
-        const blob = new Blob([csvRows.join('\n')], { type: 'text/csv' });
+        const blob = new Blob([telemetryStore.toCsv()], { type: 'text/csv' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
@@ -1288,9 +1252,9 @@
     // --- UI Update Helpers ---
     function updateDownloadProgressUI() {
         if (!totalChunksExpected) return;
-        const percent = Math.round((myChunks.size / totalChunksExpected) * 100);
+        const percent = Math.round((chunkStore.size / totalChunksExpected) * 100);
         if (elements.swarmStatsText) {
-            elements.swarmStatsText.innerText = `Downloaded: ${myChunks.size}/${totalChunksExpected} chunks (${percent}%) | Seeding active`;
+            elements.swarmStatsText.innerText = `Downloaded: ${chunkStore.size}/${totalChunksExpected} chunks (${percent}%) | Seeding active`;
         }
 
 
@@ -1322,15 +1286,15 @@
 
         for (const [, peer] of swarmPeers) {
             const tr = document.createElement('tr');
-            const sentMb = (peer.bytesSent / (1024 * 1024)).toFixed(2);
-            const recvMb = (peer.bytesReceived / (1024 * 1024)).toFixed(2);
+            const sentMb = formatBytes(peer.bytesSent);
+            const recvMb = formatBytes(peer.bytesReceived);
             const chunksHeld = peer.hasChunks.size;
 
             tr.innerHTML = `
                 <td style="font-family: monospace;">${escapeHtml(peer.displayName)} (${peer.role})</td>
                 <td><span class="badge ${peer.connectionType.includes('Direct') ? 'badge-direct' : 'badge-relay'}">${peer.connectionType}</span></td>
                 <td>${chunksHeld}/${totalChunksExpected || '?'}</td>
-                <td>${sentMb} MB / ${recvMb} MB</td>
+                <td>${sentMb} / ${recvMb}</td>
                 <td>${peer.chunksSeeded}</td>
                 <td>${peer.syncChannel && peer.syncChannel.readyState === 'open' ? '🟢 Active' : '🟡 Connecting'}</td>
                 <td>${peer.bulkChannel?.readyState || 'connecting'}</td>
@@ -1363,7 +1327,7 @@
 
         for (let i = 0, col = 0; i < totalChunksExpected; i += step, col++) {
             const x = col * blockWidth;
-            if (myChunks.has(i)) {
+            if (chunkStore.has(i)) {
                 ctx.fillStyle = '#10b981'; // Green: I have and am seeding this chunk
             } else {
                 // Check if any peer has it
@@ -1382,17 +1346,16 @@
 
     // --- Room Modal & Join Setup ---
     function joinRoom(role) {
-        const roomId = elements.roomIdInput.value.trim() || 'alpha-room';
+        const roomId = elements.roomIdInput.value.trim() || undefined;
         localDisplayName = elements.displayNameInput.value.trim() || (role === 'host' ? 'Host' : 'Guest');
 
         if (socket.readyState === WebSocket.OPEN) {
             socket.send(JSON.stringify({
-                type: 'JOIN_ROOM',
-                roomId,
-                role,
+                type: role === 'host' ? 'CREATE_ROOM' : 'JOIN_ROOM',
+                version: 1, roomId,
+                inviteToken: role === 'guest' ? new URLSearchParams(location.hash.slice(1)).get('invite') || undefined : undefined,
                 displayName: localDisplayName
             }));
-            if (elements.roomSetupModal) elements.roomSetupModal.classList.add('hidden');
         } else {
             alert('Connecting to signaling server... Please retry in a moment.');
         }
@@ -1401,16 +1364,16 @@
     if (elements.hostBtn) elements.hostBtn.onclick = () => joinRoom('host');
     if (elements.guestBtn) elements.guestBtn.onclick = () => joinRoom('guest');
 
-    if (elements.copyRoomBtn) {
-        elements.copyRoomBtn.onclick = () => {
-            const url = `${window.location.origin}/?room=${encodeURIComponent(myRoomId || 'alpha-room')}`;
-            navigator.clipboard.writeText(url).then(() => {
-                alert(`Room link copied to clipboard: ${url}`);
-            }).catch(() => {
-                prompt('Copy this room link:', url);
-            });
-        };
-    }
+    elements.copyRoomBtn.onclick = () => {
+        inviteDialog.open();
+        if (!socket.send({ type: 'GET_INVITE', version: 1, roomId: myRoomId })) inviteDialog.disconnected();
+    };
+    document.getElementById('leaveRoomBtn').onclick = () => {
+        leavingRoom = true;
+        forgetMembership();
+        authority(null);
+        if (!socket.send({ type: 'LEAVE_ROOM', version: 1, roomId: myRoomId })) location.replace(location.pathname);
+    };
 
     // Check URL search params for auto-room fill
     const urlParams = new URLSearchParams(window.location.search);
@@ -1436,7 +1399,7 @@
         if (socket.readyState === WebSocket.OPEN) {
             socket.send(JSON.stringify({
                 type: 'ROOM_CHAT',
-                sender: localDisplayName || myId,
+                version: 1, roomId: myRoomId,
                 text
             }));
             elements.chatInput.value = '';
@@ -1450,7 +1413,4 @@
         });
     }
 
-    function escapeHtml(str) {
-        return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-    }
 })();

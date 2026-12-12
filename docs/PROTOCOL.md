@@ -1,0 +1,245 @@
+# Communication Protocol
+
+## Implemented room and signaling contract (2026-12-12)
+
+The browser sends v1 requests with a connection-local `messageId`, `type`, `roomId` and object `payload`. A create request can omit the room ID to generate one. Room names are case-insensitive and contain up to 64 letters, digits, underscores or hyphens. The server assigns a fresh peer UUID per connection. WELCOME advertises the supported version. Server replies retain their flat message shapes for current consumers.
+
+- CREATE_ROOM creates an unoccupied name and returns ROOM_CREATED followed by JOINED_ROOM. JOIN_ROOM admits a guest with a room-scoped invite or consumes a disconnected member's resume token. Duplicate admission on the same socket returns its current membership. Switching rooms requires leaving first.
+- GET_INVITE returns the current guest capability and renews it after its 15-minute expiry. Share Room puts it in the URL fragment. The room ID alone cannot admit a guest. Four sockets can occupy a room.
+- ROOM_PEERS carries roles, host ID, host epoch and membership version. The server derives chat sender names and relay sender IDs. SIGNAL_OFFER, SIGNAL_ANSWER and SIGNAL_ICE carry a target and their corresponding description or candidate in the payload. Legacy flat SIGNAL, clock and chat messages use the same membership and validation checks where applicable. Reconnect and ICE-restart requests use SIGNAL.
+- LEAVE_ROOM acknowledges with LEFT_ROOM. Unexpected closure removes the socket immediately and allows a single-use resume for 15 seconds. The tab keeps its resume token in session storage across reloads. It grants re-entry with a fresh peer ID, never the previous role. A disconnected last member can resume the otherwise empty room within that window.
+- Before media selection the earliest remaining member becomes host. Departure of the current host increments the epoch. MEDIA_ACTIVE records the current host's file selection without sending file details or bytes. After media selection, host departure sets the host ID to null because verified media-source eligibility is unavailable.
+- Frames are limited to 64 KiB and 200 messages per socket per second. Protocol errors carry a bounded code. Oversized frames close with 1009 and rate violations close with 1008.
+
+The sections below describe the broader target protocol, including future media and control work.
+
+
+Status: proposed versioned protocol for review. Existing messages remain legacy/unversioned until migration tasks are approved and implemented.
+
+## 1. Transport Assignment
+
+| Transport | Message families | Delivery |
+|---|---|---|
+| WebSocket | WELCOME, room create/join/leave, peer roster, SDP/ICE, clock exchange, room membership/host-authority snapshot, chat | Reliable and ordered |
+| `control-stream` (proposed) | PLAY_CONTROL, MEDIA_ANNOUNCE, MEDIA_REPLACE, playback STATE_SNAPSHOT, CONTROL_ACK, SYNC_REQUEST | Reliable and ordered |
+| `sync-stream` | SYNC_BEACON, PEER_TELEMETRY | Unordered, no retransmission; receivers accept loss and keep newest valid sample |
+| `bulk-stream` | CHUNK_REQUEST, CHUNK_RESPONSE frames, HAVE_SNAPSHOT, HAVE_DELTA, transfer cancellation | Reliable and ordered with application backpressure |
+| State layer | validated events, compacted snapshots, durable critical events | Internal API; not a network transport |
+
+Signaling/WebSocket must never carry video/audio chunk bytes. Control and bulk channels are separate but share one PeerConnection and underlying path; control is not guaranteed to preempt browser/SCTP or network congestion.
+
+## 2. Protocol Envelope and Identifiers
+
+All JSON messages on WebSocket/control/sync/bulk text frames use a common envelope:
+
+```json
+{
+  "type": "PLAY_CONTROL",
+  "version": 1,
+  "roomId": "movie-night",
+  "mediaId": "video-001",
+  "hostEpoch": 2,
+  "sequence": 42,
+  "messageId": "c1b384be-3e8d-4c37-958a-1e0f6f362e26",
+  "sentAt": 1797072000000,
+  "payload": {
+    "action": "play",
+    "position": 12.5,
+    "timestamp": 1797072000000
+  }
+}
+```
+
+Rules:
+
+- `version` is a supported protocol major. Unknown major versions are rejected with a bounded `PROTOCOL_ERROR`.
+- `roomId` is mandatory after room admission and must match the transport's current room.
+- `mediaId` is mandatory for media/playback messages. Room-only messages use `null`.
+- `hostEpoch` is mandatory for host-authoritative state. It increases when authority changes and is server-issued.
+- `sequence` is a positive safe integer. Reliable controls are strictly increasing per `(roomId, hostEpoch)`; clients reject duplicate or lower values. Sequence gaps are allowed after reconnect because the next snapshot repairs current state.
+- `messageId` makes retries idempotent. A receiver caches a bounded recent ID window.
+- `sentAt` is informational epoch milliseconds, not a substitute for a synchronized monotonic clock.
+- Sender identity is bound to the WebSocket membership or the PeerConnection's authenticated peer record, never accepted from a caller-supplied `sender` field.
+- Parsers validate types, range, size, allowed keys, epoch and identifier binding before mutation.
+
+## 3. Message Families
+
+### 3.1 WebSocket room and signaling messages
+
+**Client -> server `CREATE_ROOM`**
+
+```json
+{"type":"CREATE_ROOM","version":1,"messageId":"...","payload":{"displayName":"Alice"}}
+```
+
+Response: `ROOM_CREATED` with `roomId`, `selfId`, `hostId`, `hostEpoch`, `inviteToken`, and `expiresAt`. The invite token is an unguessable bearer capability with bounded expiry and scope; do not persist a reusable host secret in a URL.
+
+**Client -> server `JOIN_ROOM`**
+
+```json
+{"type":"JOIN_ROOM","version":1,"messageId":"...","payload":{"roomId":"movie-night","inviteToken":"...","displayName":"Bob"}}
+```
+
+Response: `JOINED_ROOM` with server-assigned role, `hostId`, `hostEpoch`, `roomVersion`, `mediaId` or null, and peer roster. Client-requested role is ignored.
+
+**Server -> room `ROOM_PEERS`**
+
+Carries sanitized member IDs, roles, display names, current host ID/epoch, and room version. No WebSocket objects, tokens, ICE credentials, or media bytes.
+
+**WebSocket `SIGNAL_OFFER`, `SIGNAL_ANSWER`, `SIGNAL_ICE`**
+
+Each includes `roomId`, `from`, `target`, `negotiationId`, protocol version, and bounded SDP/candidate payload. Server derives `from`, verifies both peers are current room members, and relays only to `target`. Candidate queueing and glare policy are client-side.
+
+**Clock exchange**
+
+Client sends `CLOCK_PING {requestId, clientSendEpochMs}`. Server records `serverReceiveEpochMs` and sends `CLOCK_PONG {requestId, clientSendEpochMs, serverReceiveEpochMs, serverSendEpochMs}`. Client records `clientReceiveEpochMs` (`t4`). Using epoch timestamps `t1` (client send), `t2` (server receive), `t3` (server send), and `t4` (client receive), it computes offset `((t2 - t1) + (t3 - t4)) / 2` and RTT `(t4 - t1) - (t3 - t2)`, rejects negative/implausible RTT, and keeps a bounded set of low-RTT samples. Epoch time changes reset or invalidate samples. This estimate assumes bounded clock-rate change over one exchange; it is not sub-millisecond guaranteed.
+
+**`ROOM_CHAT`**
+
+Carries message ID, room ID, text (bounded length), and server timestamp. Server derives sender ID/name from membership and escapes only at rendering boundary.
+
+### 3.2 Reliable control channel
+
+The proposed additional `control-stream` is ordered/reliable and carries:
+
+- `MEDIA_ANNOUNCE`: host-authoritative media metadata and authenticated manifest reference.
+- `MEDIA_REPLACE`: new `mediaId`, manifest digest, and state reset.
+- `PLAY_CONTROL`: play, pause, seek; current position, host timestamp, playback rate/state.
+- `STATE_SNAPSHOT`: current epoch, media ID, latest control sequence, current playback state.
+- `SYNC_REQUEST`: guest asks for current snapshot after joining/reconnect.
+- `CONTROL_ACK`: optional delivery/application acknowledgement; ack does not imply media buffering.
+
+Example `PLAY_CONTROL`:
+
+```json
+{
+  "type":"PLAY_CONTROL",
+  "version":1,
+  "roomId":"movie-night",
+  "mediaId":"video-001",
+  "hostEpoch":2,
+  "sequence":42,
+  "messageId":"c1b384be-3e8d-4c37-958a-1e0f6f362e26",
+  "sentAt":1797072000000,
+  "payload":{
+    "action":"play",
+    "position":12.5,
+    "timestamp":1797072000000,
+    "playbackRate":1.0
+  }
+}
+```
+
+Controls are accepted only from the current host peer record and only for the current host epoch and media ID. `pause` and `seek` are reliable state transitions, not beacons. Duplicate `messageId`/sequence is idempotently ignored.
+
+### 3.3 Unreliable sync channel
+
+`SYNC_BEACON` is deliberately compact and sent periodically. It includes `roomId`, `mediaId`, `hostEpoch`, `sequence`, `sentAt`, and payload `{position, playbackRate, state}`. It may be lost, reordered, or superseded. The receiver accepts only a newer beacon for the current epoch/media from the current host. It must never apply a beacon as a command to change media generation or host.
+
+`PEER_TELEMETRY` is non-authoritative; it may be sampled or dropped. Telemetry is not persisted as a critical event.
+
+### 3.4 Bulk channel and media manifest
+
+**`MEDIA_ANNOUNCE.payload`**
+
+```json
+{
+  "name":"movie.mp4",
+  "mimeType":"video/mp4",
+  "size":73400320,
+  "chunkSize":65536,
+  "chunkCount":1120,
+  "manifestAlgorithm":"sha-256",
+  "manifestDigest":"base64-or-hex-digest",
+  "manifestProofType":"signed-manifest",
+  "durationMs":120000,
+  "capabilities":{"progressive":true}
+}
+```
+
+The manifest is authenticated to the room's authorized host and media ID. It contains per-chunk hashes or a Merkle root/proofs. Receivers validate dimensions, file-size cap, count consistency, allowed MIME, digest and authority before scheduling chunks. `durationMs` and codec labels are hints until decoded by a browser.
+
+**`CHUNK_REQUEST`**
+
+```json
+{
+  "type":"CHUNK_REQUEST","version":1,"roomId":"movie-night","mediaId":"video-001",
+  "requestId":"req-82","sequence":91,
+  "payload":{"index":17,"offset":0,"length":65536,"priority":"playback"}
+}
+```
+
+Request is valid only for current room/media, valid chunk index/byte bounds, and a peer advertising that verified piece. Request limits and per-peer inflight caps apply.
+
+**`CHUNK_RESPONSE`**
+
+JSON header includes `requestId`, `mediaId`, `index`, `totalLength`, `manifestDigest`, and proof metadata, followed by the binary payload on the same ordered bulk channel. The receiver binds the next binary frame to the outstanding request header, validates exact length and cryptographic proof, then stores and advertises. Since 64 KiB data plus frame overhead can exceed a negotiated channel limit, implementations must check `pc.sctp.maxMessageSize`; if necessary, use binary segments carrying `transferId`, `offset`, `segmentLength`, and `final`, with an explicit reassembly cap and timeout.
+
+**Availability**
+
+- `HAVE_SNAPSHOT`: bounded list/bitmap or ranges plus `mediaId` and snapshot revision.
+- `HAVE_DELTA`: indices added/removed, monotonically increasing availability revision.
+- Availability means cryptographically verified and currently servable, not merely requested or cached.
+- On reconnect, exchange a snapshot; old media/revision announcements are discarded.
+
+### 3.5 State-management events
+
+Normalized internal event shape:
+
+```json
+{
+  "eventId":"...",
+  "roomId":"movie-night",
+  "mediaId":"video-001",
+  "hostEpoch":2,
+  "sequence":42,
+  "kind":"PLAY_CONTROL",
+  "critical":true,
+  "occurredAt":1797072000000,
+  "payload":{"action":"play","position":12.5}
+}
+```
+
+Critical events are written transactionally and never coalesced away. Replaceable telemetry/state updates are keyed by room/media/peer/type; only the highest valid sequence is retained per coalescing window. Compacted snapshot stores the last included sequence and covered time interval.
+
+## 4. Ordering, Epochs and Idempotency
+
+- Server is authoritative for membership and host epoch. On host departure it atomically increments epoch and either promotes an eligible complete verified source or records `NO_AUTHORITY`.
+- Host's reliable control sequence increases monotonically within an epoch. Media replacement changes `mediaId`; it does not make old messages valid.
+- A receiver checks room, peer binding, host ID/epoch, media ID, protocol version, sequence and message ID before state mutation.
+- New epoch requires a `STATE_SNAPSHOT`; prior-epoch controls/beacons are rejected.
+- `MEDIA_REPLACE` aborts old requests and clears active media ownership before accepting new media.
+- Sequence gaps in reliable messages require snapshot/replay recovery; beacon gaps are normal.
+- Persisted event replay is idempotent by event ID and must respect current epoch.
+
+## 5. Error Responses and Limits
+
+`PROTOCOL_ERROR` includes an error code, request/message ID when available, retryable boolean, and bounded safe description. It must not echo secrets or arbitrary payloads.
+
+Reject:
+
+- unsupported protocol major/type;
+- room/member mismatch;
+- invalid epoch/media/sequence;
+- payloads over configured WebSocket/DataChannel limits;
+- invalid chunk index/length/proof;
+- out-of-range byte range or unsafe integer;
+- rate or queue limit violations.
+
+Initial configurable limits (to be measured/reviewed before release):
+
+- room: maximum 4 participants;
+- WebSocket JSON message: maximum 64 KiB;
+- control/sync JSON: maximum 16 KiB;
+- chunk: nominal 64 KiB, segmentation bounded by negotiated `maxMessageSize`;
+- maximum in-flight chunk requests: 12 per peer (current baseline);
+- bulk queue high/low watermarks: provisional 1 MiB / 256 KiB;
+- one active media per room; file size cap is deployment-configured and must be displayed;
+- chat: maximum 2 KiB UTF-8 per message and rate-limited per member.
+
+## 6. Compatibility and Migration
+
+- Existing unversioned `JOIN_ROOM`, `SIGNAL`, `NTP_PING`, `ROOM_CHAT`, `METADATA`, `HAVE_CHUNKS`, `HAVE_PIECE`, `REQUEST_CHUNK`, `CHUNK_HEADER`, and `SYNC_BEACON` are legacy protocol.
+- Do not silently reinterpret legacy payloads. During migration, server negotiates `protocolVersion` and browser advertises supported DataChannel labels.
+- Add `control-stream` only after a channel capability handshake; peers without it remain on a documented compatibility path temporarily.
+- Introduce versioned envelopes for room/signaling first, then control, then bulk, and remove legacy support only after integration/browser tests demonstrate both sides upgrade together.

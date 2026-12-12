@@ -1,14 +1,11 @@
 const test = require('node:test');
 const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
 
-function computeAdler32(buffer) {
-    let a = 1, b = 0;
-    const MOD = 65521;
-    for (let i = 0; i < buffer.length; i++) {
-        a = (a + buffer[i]) % MOD;
-        b = (b + a) % MOD;
-    }
-    return ((b << 16) | a) >>> 0;
+function moduleDataUrl(relativePath) {
+    const source = fs.readFileSync(path.join(__dirname, '..', relativePath), 'utf8');
+    return 'data:text/javascript;base64,' + Buffer.from(source).toString('base64');
 }
 
 // BitTorrent-Style Chunk Scheduler implementation for testing
@@ -99,6 +96,11 @@ class SwarmScheduler {
 }
 
 test('BitTorrent-Style Swarm Scheduler & Seeding Tests', async (t) => {
+    const integrity = await import(moduleDataUrl('public/js/chunk-integrity.js'));
+    const storeModule = await import(moduleDataUrl('public/js/chunk-store.js'));
+    const computeAdler32 = integrity.computeAdler32;
+    const ChunkStore = storeModule.ChunkStore;
+
     await t.test('Adler32 Checksum verification detects corrupt chunks', () => {
         const cleanChunk = Buffer.from('Video frame payload binary data 64KB simulation');
         const checksum = computeAdler32(cleanChunk);
@@ -111,6 +113,29 @@ test('BitTorrent-Style Swarm Scheduler & Seeding Tests', async (t) => {
         const corruptedChunk = Buffer.from(cleanChunk);
         corruptedChunk[5] ^= 0xFF; // Flip bit
         assert.notStrictEqual(computeAdler32(corruptedChunk), checksum);
+    });
+
+    await t.test('ChunkStore preserves payload and ownership independently', () => {
+        const store = new ChunkStore();
+        assert.strictEqual(store.size, 0);
+
+        store.addOwned(3);
+        assert.strictEqual(store.has(3), true);
+        assert.strictEqual(store.size, 1);
+        assert.strictEqual(store.get(3), undefined);
+
+        const payload = new Uint8Array([1, 2, 3]).buffer;
+        store.add(3, payload);
+        assert.strictEqual(store.hasPayload(3), true);
+        assert.strictEqual(store.get(3), payload);
+        assert.deepStrictEqual(store.indices(), [3]);
+
+        store.add(3, payload);
+        assert.strictEqual(store.size, 1);
+
+        store.delete(3);
+        assert.strictEqual(store.has(3), false);
+        assert.strictEqual(store.hasPayload(3), false);
     });
 
     await t.test('Scheduler prioritizes urgent playback range before background chunks', () => {
