@@ -1,0 +1,7 @@
+Metric_Category,Test_Scenario,Metric_Name,Baseline_Naive,Proposed_Improved,Improvement_Delta
+File_Distribution,6_Guests_100MB_File,Host_Upload_MB,600,118.0,-80.3%
+File_Distribution,6_Guests_100MB_File,Completion_Time_Sec,600,138,-77.0%
+File_Distribution,6_Guests_100MB_File,Guest_Seeding_Offload,0%,80.3%,+80.3%
+Media_Sync,120s_Playback_30ms_Jitter,Hard_Seek_Count,297,0,-297 seeks
+Media_Sync,120s_Playback_30ms_Jitter,Mean_Playout_Drift_Ms,33.8,24.8,9.0 ms
+Media_Sync,120s_Playback_30ms_Jitter,Time_Outside_30ms_Tol_Sec,60.1,43.5,Stabilized

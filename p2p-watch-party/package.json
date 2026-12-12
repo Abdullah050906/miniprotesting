@@ -1,10 +1,12 @@
 {
   "name": "p2p-watch-party",
-  "version": "1.0.0",
-  "description": "Decentralized P2P Watch Party",
+  "version": "2.0.0",
+  "description": "Decentralized P2P Watch Party with Adaptive Rate-Stretching Synchronization and BitTorrent-Style Seeding Swarm",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test tests/*.test.js && node tests/run_all_benchmarks.js",
+    "benchmark": "node tests/run_all_benchmarks.js"
   },
   "dependencies": {
     "express": "^4.19.2",

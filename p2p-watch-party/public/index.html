@@ -3,106 +3,631 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Multi-Guest P2P Watch Party</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Cpath fill=%27%236c63ff%27 d=%27M5 2v28l24-14z%27/%3E%3C/svg%3E">
+    <title>Decentralized P2P Watch Party Platform</title>
     <style>
+        :root {
+            --bg-dark: #0a0e17;
+            --card-bg: #111827;
+            --border-color: #1f2937;
+            --text-primary: #f8fafc;
+            --text-secondary: #94a3b8;
+            --cyan-accent: #06b6d4;
+            --cyan-glow: rgba(6, 182, 212, 0.25);
+            --green-accent: #10b981;
+            --yellow-accent: #f59e0b;
+            --red-accent: #ef4444;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
         body {
-            font-family: Arial, sans-serif;
-            background-color: #0f172a;
-            color: #f8fafc;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+            background-color: var(--bg-dark);
+            color: var(--text-primary);
+            min-height: 100vh;
             display: flex;
             flex-direction: column;
-            align-items: center;
-            justify-content: center;
-            min-height: 100vh;
-            margin: 0;
         }
-        h1 {
-            margin-bottom: 5px;
-            color: #38bdf8;
-        }
-        .role-selector, .controls {
-            margin-bottom: 15px;
+
+        header {
+            background-color: rgba(17, 24, 39, 0.85);
+            backdrop-filter: blur(8px);
+            border-bottom: 1px solid var(--border-color);
+            padding: 12px 24px;
             display: flex;
-            gap: 10px;
             align-items: center;
+            justify-content: space-between;
+            position: sticky;
+            top: 0;
+            z-index: 50;
         }
-        button, input[type="file"] {
+
+        .header-title {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .header-title h1 {
+            font-size: 1.15rem;
+            color: var(--cyan-accent);
+            letter-spacing: -0.025em;
+        }
+
+        .tag {
+            font-size: 0.72rem;
             background: #1e293b;
             color: #38bdf8;
-            border: 1px solid #38bdf8;
-            padding: 8px 16px;
+            padding: 2px 8px;
+            border-radius: 9999px;
+            font-family: monospace;
+            border: 1px solid #334155;
+        }
+
+        .header-meta {
+            display: flex;
+            align-items: center;
+            gap: 16px;
+            font-size: 0.85rem;
+            font-family: monospace;
+        }
+
+        .meta-pill {
+            background: #1e293b;
+            padding: 4px 10px;
             border-radius: 6px;
-            cursor: pointer;
+            border: 1px solid var(--border-color);
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .meta-pill span {
+            color: var(--cyan-accent);
             font-weight: bold;
         }
-        button:hover {
-            background: #38bdf8;
-            color: #0f172a;
+
+        .main-container {
+            flex: 1;
+            max-width: 1400px;
+            width: 100%;
+            margin: 0 auto;
+            padding: 20px;
+            display: grid;
+            grid-template-columns: 1fr 380px;
+            gap: 20px;
         }
-        .hidden {
-            display: none !important;
+
+        @media (max-width: 1024px) {
+            .main-container {
+                grid-template-columns: 1fr;
+            }
         }
+
+        .video-section {
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+        }
+
         .video-container {
             position: relative;
             width: 100%;
-            max-width: 800px;
             background: #000;
-            border-radius: 8px;
+            border-radius: 10px;
             overflow: hidden;
-            box-shadow: 0 10px 25px rgba(0, 0, 0, 0.5);
+            border: 1px solid var(--border-color);
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
+            aspect-ratio: 16 / 9;
+            display: flex;
+            align-items: center;
+            justify-content: center;
         }
+
         video {
             width: 100%;
-            height: auto;
-            display: block;
+            height: 100%;
+            object-fit: contain;
         }
+
         #videoLoader {
             position: absolute;
-            top: 0;
-            left: 0;
-            width: 100%;
-            height: 100%;
-            background: rgba(10, 10, 15, 0.9);
+            inset: 0;
+            background: rgba(10, 14, 23, 0.92);
             display: flex;
             flex-direction: column;
-            justify-content: center;
             align-items: center;
-            color: #00ffcc;
-            font-family: monospace;
-            border-radius: 8px;
-            transition: opacity 0.5s ease;
+            justify-content: center;
+            gap: 12px;
             z-index: 10;
+            transition: opacity 0.4s ease;
+        }
+
+        .loader-spinner {
+            width: 42px;
+            height: 42px;
+            border: 3px solid rgba(6, 182, 212, 0.2);
+            border-top-color: var(--cyan-accent);
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+        }
+
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+
+        .controls-card {
+            background: var(--card-bg);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 14px 18px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 10px;
+        }
+
+        button {
+            background: #1e293b;
+            color: var(--cyan-accent);
+            border: 1px solid var(--cyan-accent);
+            padding: 8px 16px;
+            border-radius: 6px;
+            cursor: pointer;
+            font-weight: 600;
+            font-size: 0.85rem;
+            transition: all 0.2s ease;
+        }
+
+        button:hover {
+            background: var(--cyan-accent);
+            color: #000;
+            box-shadow: 0 0 12px var(--cyan-glow);
+        }
+
+        button.btn-danger {
+            border-color: var(--red-accent);
+            color: var(--red-accent);
+        }
+        button.btn-danger:hover {
+            background: var(--red-accent);
+            color: #fff;
+        }
+
+        button.btn-secondary {
+            border-color: #475569;
+            color: #cbd5e1;
+        }
+        button.btn-secondary:hover {
+            background: #334155;
+            color: #fff;
+        }
+
+        input[type="file"] {
+            display: none;
+        }
+
+        .file-upload-label {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            background: #1e293b;
+            color: var(--cyan-accent);
+            border: 1px solid var(--cyan-accent);
+            padding: 8px 16px;
+            border-radius: 6px;
+            cursor: pointer;
+            font-weight: 600;
+            font-size: 0.85rem;
+        }
+
+        .file-upload-label:hover {
+            background: var(--cyan-accent);
+            color: #000;
+        }
+
+        /* Telemetry Cards Grid */
+        .telemetry-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+            gap: 12px;
+        }
+
+        .stat-card {
+            background: var(--card-bg);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 12px 14px;
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+
+        .stat-label {
+            font-size: 0.72rem;
+            text-transform: uppercase;
+            color: var(--text-secondary);
+            letter-spacing: 0.05em;
+        }
+
+        .stat-value {
+            font-size: 1.25rem;
+            font-weight: bold;
+            font-family: monospace;
+            color: var(--cyan-accent);
+        }
+
+        /* Swarm Chunk Matrix Card */
+        .card {
+            background: var(--card-bg);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .card-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+
+        .card-title {
+            font-size: 0.95rem;
+            font-weight: 600;
+            color: #e2e8f0;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        canvas#chunkCanvas {
+            width: 100%;
+            height: 24px;
+            background: #0f172a;
+            border-radius: 4px;
+            border: 1px solid #334155;
+            display: block;
+        }
+
+        .legend {
+            display: flex;
+            gap: 16px;
+            font-size: 0.75rem;
+            color: var(--text-secondary);
+        }
+
+        .legend-item {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .color-dot {
+            width: 10px;
+            height: 10px;
+            border-radius: 2px;
+        }
+
+        /* Diagnostics Table */
+        .table-container {
+            overflow-x: auto;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 0.8rem;
+            text-align: left;
+        }
+
+        th {
+            background: #1e293b;
+            color: var(--text-secondary);
+            padding: 8px 10px;
+            font-weight: 600;
+            border-bottom: 1px solid var(--border-color);
+        }
+
+        td {
+            padding: 8px 10px;
+            border-bottom: 1px solid #1e293b;
+        }
+
+        .badge {
+            font-size: 0.7rem;
+            padding: 2px 6px;
+            border-radius: 4px;
+            font-weight: 600;
+        }
+
+        .badge-direct {
+            background: rgba(16, 185, 129, 0.15);
+            color: var(--green-accent);
+            border: 1px solid rgba(16, 185, 129, 0.4);
+        }
+
+        .badge-relay {
+            background: rgba(245, 158, 11, 0.15);
+            color: var(--yellow-accent);
+            border: 1px solid rgba(245, 158, 11, 0.4);
+        }
+
+        /* Sidebar / Chat */
+        .sidebar {
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+        }
+
+        .chat-card {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            height: 480px;
+        }
+
+        .chat-messages {
+            flex: 1;
+            overflow-y: auto;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            padding-right: 4px;
+            font-size: 0.85rem;
+        }
+
+        .chat-entry {
+            background: #1e293b;
+            padding: 6px 10px;
+            border-radius: 6px;
+            border: 1px solid #334155;
+            word-break: break-word;
+        }
+
+        .chat-entry strong {
+            color: var(--cyan-accent);
+        }
+
+        .chat-input-row {
+            display: flex;
+            gap: 8px;
+            margin-top: 10px;
+        }
+
+        input[type="text"] {
+            background: #0f172a;
+            border: 1px solid #334155;
+            border-radius: 6px;
+            color: #fff;
+            padding: 8px 12px;
+            font-size: 0.85rem;
+            flex: 1;
+            outline: none;
+        }
+
+        input[type="text"]:focus {
+            border-color: var(--cyan-accent);
+        }
+
+        /* Modal */
+        .modal-overlay {
+            position: fixed;
+            inset: 0;
+            background: rgba(0, 0, 0, 0.8);
+            backdrop-filter: blur(4px);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            z-index: 100;
+        }
+
+        .modal-content {
+            background: var(--card-bg);
+            border: 1px solid var(--border-color);
+            border-radius: 10px;
+            width: 90%;
+            max-width: 440px;
+            padding: 24px;
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+            box-shadow: 0 20px 40px rgba(0, 0, 0, 0.8);
+        }
+
+        .modal-title {
+            font-size: 1.2rem;
+            color: var(--cyan-accent);
+            font-weight: bold;
+        }
+
+        .input-group {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+
+        .input-group label {
+            font-size: 0.8rem;
+            color: var(--text-secondary);
+        }
+
+        .modal-actions {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 12px;
+            margin-top: 8px;
+        }
+
+        .hidden {
+            display: none !important;
         }
     </style>
 </head>
 <body>
 
-    <h1>P2P Watch Party Hub</h1>
-    
-    <!-- Role Selection View -->
-    <div id="roleSelection" class="role-selector">
-        <p>Choose your role:</p>
-        <button id="hostRoleBtn">Host Room</button>
-        <button id="guestRoleBtn">Join as Guest</button>
+    <!-- Header Navigation & NTP Telemetry -->
+    <header>
+        <div class="header-title">
+            <h1>P2P Watch Party Swarm</h1>
+            <span class="tag">WebRTC Mesh + AMP</span>
+        </div>
+        <div class="header-meta">
+            <div class="meta-pill"><span id="roomDisplay">Room: Not Connected</span></div>
+            <div class="meta-pill">NTP Offset: <span id="clockOffsetDisplay">--</span></div>
+            <div class="meta-pill">RTT: <span id="rttDisplay">--</span></div>
+            <button id="copyRoomBtn" class="btn-secondary" style="padding: 4px 10px; font-size: 0.75rem;">📋 Share Room</button>
+        </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <div class="main-container">
+        <div class="video-section">
+            
+            <!-- Video Player Display -->
+            <div class="video-container">
+                <video id="localVideo" controls playsinline></video>
+                <div id="videoLoader">
+                    <div class="loader-spinner"></div>
+                    <div style="font-size: 1.1rem; font-weight: bold; color: var(--cyan-accent);">P2P Swarm Engine</div>
+                    <div id="loaderText" style="font-size: 0.85rem; color: var(--text-secondary);">Connecting to room & waiting for video stream...</div>
+                </div>
+            </div>
+
+            <button id="enablePlayback" class="hidden" type="button">Enable synchronized playback</button>
+            <!-- Host Video Broadcast Bar -->
+            <div id="hostControls" class="controls-card hidden">
+                <div style="display: flex; align-items: center; gap: 12px;">
+                    <label class="file-upload-label">
+                        📁 Select Video File (MP4 or WebM)
+                        <input type="file" id="videoFilePicker" accept="video/mp4,video/webm">
+                    </label>
+                    <button id="hostPlayback" type="button" disabled>▶ Play</button>
+                    <span id="fileInfoText" style="font-size: 0.85rem; color: var(--text-secondary); font-family: monospace;">No file loaded yet</span>
+                </div>
+                <div style="font-size: 0.8rem; color: var(--green-accent); font-weight: 600;">👑 Authoritative Host</div>
+            </div>
+
+            <!-- Predictive Rate-Stretching Telemetry Bar -->
+            <div class="telemetry-grid">
+                <div class="stat-card">
+                    <span class="stat-label">Playout Drift (Skew)</span>
+                    <span class="stat-value" id="telemetrySkew">0 ms</span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-label">Adaptive Speed Rate</span>
+                    <span class="stat-value" id="telemetryRate">1.00x</span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-label">Sync Controller State</span>
+                    <span class="stat-value" id="telemetryState" style="font-size: 0.95rem;">Standby</span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-label">Hard Seeks Triggered</span>
+                    <span class="stat-value" id="telemetrySeeks">0</span>
+                </div>
+            </div>
+
+            <!-- Torrent Chunk Distribution Matrix -->
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">📦 BitTorrent Swarm Availability & Seeding Matrix</span>
+                    <span id="swarmStatsText" style="font-size: 0.8rem; font-family: monospace; color: var(--cyan-accent);">Waiting for torrent metadata...</span>
+                </div>
+                <canvas id="chunkCanvas" width="800" height="24"></canvas>
+                <div class="legend">
+                    <div class="legend-item"><div class="color-dot" style="background: #10b981;"></div> Downloaded & Seeding (Me)</div>
+                    <div class="legend-item"><div class="color-dot" style="background: #0284c7;"></div> Available in Peer Swarm</div>
+                    <div class="legend-item"><div class="color-dot" style="background: #334155;"></div> Pending / Missing</div>
+                </div>
+            </div>
+
+            <!-- WebRTC Peer Mesh Diagnostics -->
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">🌐 Connected Peer Mesh Diagnostics</span>
+                    <div style="display: flex; gap: 8px;">
+                        <button id="injectDriftBtn" class="btn-secondary" style="font-size: 0.75rem; padding: 4px 10px;">⚡ Inject +450ms Drift</button>
+                        <button id="exportCsvBtn" style="font-size: 0.75rem; padding: 4px 10px;">📊 Export Metrics (CSV)</button>
+                    </div>
+                </div>
+                <div class="table-container">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Peer (Role)</th>
+                                <th>Connection Type</th>
+                                <th>Chunks Held</th>
+                                <th>Sent / Received</th>
+                                <th title="Counts every piece sent, including repeat sends">Chunk Sends</th>
+                                <th>Sync Channel</th>
+                                <th>Bulk Channel</th>
+                            </tr>
+                        </thead>
+                        <tbody id="peerTableBody">
+                            <tr>
+                                <td colspan="6" style="text-align: center; color: var(--text-secondary); padding: 16px;">
+                                    No external peers connected yet. Invite a peer to this room!
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+        </div>
+
+        <!-- Sidebar / Chat & Telemetry -->
+        <div class="sidebar">
+            <div class="card chat-card">
+                <div class="card-header">
+                    <span class="card-title">💬 Swarm Room Chat</span>
+                    <span style="font-size: 0.75rem; color: var(--text-secondary);">Direct & Relayed</span>
+                </div>
+                <div class="chat-messages" id="chatMessages">
+                    <p class="chat-entry"><strong>System:</strong> Welcome to the P2P Mesh Watch Party platform.</p>
+                </div>
+                <div class="chat-input-row">
+                    <input type="text" id="chatInput" placeholder="Send message to room...">
+                    <button id="sendChatBtn">Send</button>
+                </div>
+            </div>
+
+            <!-- Architecture Info -->
+            <div class="card" style="font-size: 0.78rem; color: var(--text-secondary); line-height: 1.4;">
+                <div class="card-title" style="font-size: 0.85rem;">🎓 Project Architecture</div>
+                <p>• <strong>Channel 1 (sync-stream):</strong> SCTP unordered, unreliable for sub-20ms playout heartbeats.</p>
+                <p>• <strong>Channel 2 (bulk-stream):</strong> SCTP ordered with 256KB backpressure queue for torrent chunks.</p>
+                <p>• <strong>Adaptive Rate Stretching:</strong> Micro-tunes <code>playbackRate</code> (0.92x–1.08x) for drift &le; 1000ms, eliminating audio pops and stuttering hard seeks.</p>
+                <p>• <strong>Service Worker:</strong> Intercepts <code>/stream</code> to feed chunks progressively to HTML5 player.</p>
+            </div>
+        </div>
     </div>
 
-    <!-- Host Specific Controls -->
-    <div id="hostControls" class="controls hidden">
-        <input type="file" id="videoFilePicker" accept="video/mp4">
-        <span id="peerCount" style="color: #38bdf8; font-family: monospace;">Connected Peers: 0</span>
-    </div>
-
-    <!-- Guest Specific Controls -->
-    <div id="guestControls" class="controls hidden">
-        <span id="guestStatusLabel" style="color: #38bdf8; font-family: monospace;">Status: Connecting to room...</span>
-    </div>
-
-    <div class="video-container">
-        <video id="localVideo" controls playsinline></video>
-        
-        <div id="videoLoader">
-            <div style="font-size: 18px; font-weight: bold; margin-bottom: 10px;">📥 P2P Watch Party</div>
-            <div id="loaderText" style="font-size: 14px; color: #a5f3fc;">Select your role above to begin...</div>
+    <!-- Room Setup Modal -->
+    <div id="roomSetupModal" class="modal-overlay">
+        <div class="modal-content">
+            <div class="modal-title">Join P2P Watch Party Room</div>
+            <div class="input-group">
+                <label for="roomIdInput">Room Identifier</label>
+                <input type="text" id="roomIdInput" value="alpha-room" placeholder="e.g. movie-night-42">
+            </div>
+            <div class="input-group">
+                <label for="displayNameInput">Your Screen Name</label>
+                <input type="text" id="displayNameInput" placeholder="e.g. Alice">
+            </div>
+            <div class="modal-actions">
+                <button id="hostBtn">Host Room</button>
+                <button id="guestBtn" class="btn-secondary">Join as Guest</button>
+            </div>
         </div>
     </div>
 
