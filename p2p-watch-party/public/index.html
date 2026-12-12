@@ -418,6 +418,19 @@
             border-color: var(--cyan-accent);
         }
 
+        #shareDialog {
+            margin: auto;
+            width: min(90vw, 440px);
+            padding: 20px;
+            background: var(--card-bg);
+            color: var(--text-primary);
+            border: 1px solid var(--border-color);
+            border-radius: 10px;
+        }
+        #shareDialog::backdrop { background: rgba(0, 0, 0, 0.65); }
+        #inviteStatus { margin-top: 10px; }
+        #shareDialog form button { width: 100%; }
+
         /* Modal */
         .modal-overlay {
             position: fixed;
@@ -484,9 +497,23 @@
             <div class="meta-pill"><span id="roomDisplay">Room: Not Connected</span></div>
             <div class="meta-pill">NTP Offset: <span id="clockOffsetDisplay">--</span></div>
             <div class="meta-pill">RTT: <span id="rttDisplay">--</span></div>
-            <button id="copyRoomBtn" class="btn-secondary" style="padding: 4px 10px; font-size: 0.75rem;">📋 Share Room</button>
+            <button disabled id="leaveRoomBtn">Leave room</button>
+            <button disabled id="copyRoomBtn" class="btn-secondary" style="padding: 4px 10px; font-size: 0.75rem;">📋 Share Room</button>
+
         </div>
     </header>
+
+    <dialog id="shareDialog" aria-labelledby="inviteLabel">
+        <div class="input-group">
+            <label for="inviteLink" id="inviteLabel">Room invite link</label>
+            <input type="text" id="inviteLink" readonly>
+        </div>
+        <p id="inviteStatus" role="status"></p>
+        <div class="modal-actions">
+            <button id="copyInviteBtn" disabled>Copy link</button>
+            <form method="dialog"><button id="closeInviteBtn" class="btn-secondary">Close</button></form>
+        </div>
+    </dialog>
 
     <!-- Main Workspace -->
     <div class="main-container">
@@ -618,15 +645,16 @@
             <div class="modal-title">Join P2P Watch Party Room</div>
             <div class="input-group">
                 <label for="roomIdInput">Room Identifier</label>
-                <input type="text" id="roomIdInput" value="alpha-room" placeholder="e.g. movie-night-42">
+                <input type="text" id="roomIdInput" maxlength="64" placeholder="Name your room or leave blank to generate an ID">
             </div>
             <div class="input-group">
                 <label for="displayNameInput">Your Screen Name</label>
                 <input type="text" id="displayNameInput" placeholder="e.g. Alice">
             </div>
+            <p role="status" id="roomError">Connecting to room server...</p>
             <div class="modal-actions">
-                <button id="hostBtn">Host Room</button>
-                <button id="guestBtn" class="btn-secondary">Join as Guest</button>
+                <button disabled id="hostBtn">Host Room</button>
+                <button disabled id="guestBtn" class="btn-secondary">Join as Guest</button>
             </div>
         </div>
     </div>

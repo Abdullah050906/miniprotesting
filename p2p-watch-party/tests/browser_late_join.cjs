@@ -27,7 +27,8 @@ async function main() {
     for (let retry = 0; retry < 2; retry++) {
         await late.join(room, 'Retry guest', 'guest');
         await waitFor(() => late.read('peerTableBody.rows.length === 2'));
-        await late.navigate();
+        await late.read('leaveRoomBtn.click()', true);
+        await waitFor(() => late.read("!roomSetupModal.classList.contains('hidden')"));
         await waitFor(async () => (await guest.rows()).length === 1);
     }
     await late.join(room, 'Retry guest', 'guest');

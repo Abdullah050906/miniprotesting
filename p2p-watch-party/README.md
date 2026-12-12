@@ -7,6 +7,12 @@
 
 ---
 
+## Joining and leaving a room
+
+Open the application, enter a display name and choose **Host Room**. Supply an unused room name or leave it blank for a generated ID. Choose **Share Room** to see the guest invite link. If automatic copying is blocked, select the displayed link and copy it manually. Invites expire after 15 minutes. Guests open that link and choose **Join as Guest**. A room supports four participants, including the host. Chat, invitations and **Leave room** work before anyone selects a video.
+
+A refreshed tab attempts to rejoin. If the host leaves before selecting media, the earliest remaining participant becomes host. Once media has been selected, host departure leaves the room without playback authority. Create a new room to start another hosted session.
+
 ## 1. Executive Summary & Research Foundation
 
 Collaborative web-based watch parties typically rely on centralized cloud media ingestion servers (fanning out duplicate multi-gigabyte video streams) or basic reactive client-server synchronization over WebSockets. When local network latency fluctuates or clock drift occurs, traditional systems execute aggressive **hard-seeks** (`video.currentTime = targetTime`), causing jarring video stutter, audio pops, and repetitive buffering wheels. Furthermore, multiplexing high-volume file transfers on the same connection as real-time sync messages causes severe head-of-line blocking (the "Traffic Jam" problem).
