@@ -1096,14 +1096,18 @@
         }
     }
 
-    function isTimeBuffered(videoEl, targetTime) {
-        const buffered = videoEl.buffered;
-        for (let i = 0; i < buffered.length; i++) {
-            if (targetTime >= buffered.start(i) && targetTime <= buffered.end(i) - 0.5) {
-                return true;
-            }
+    let lastHardSeekAt = 0;
+
+    function areChunksReadyAroundTime(targetTime, count = 8) {
+        const duration = elements.videoElement.duration;
+        if (!duration || !totalChunksExpected || !Number.isFinite(duration)) return false;
+        const ratio = Math.min(1, Math.max(0, targetTime / duration));
+        const startIdx = Math.floor(ratio * totalChunksExpected);
+        const endIdx = Math.min(totalChunksExpected - 1, startIdx + count);
+        for (let i = startIdx; i <= endIdx; i++) {
+            if (!myChunks.has(i)) return false;
         }
-        return false;
+        return true;
     }
 
     function prioritizeChunksAroundTime(targetTime) {
@@ -1127,7 +1131,8 @@
         if (isHost) return; // Follower-only logic
 
         const nowGlobal = getSynchronizedGlobalTime();
-        const transitDelaySec = Math.max(0, (nowGlobal - beacon.globalTimestamp) / 1000);
+        const rawTransitSec = (nowGlobal - beacon.globalTimestamp) / 1000;
+        const transitDelaySec = ntpSamples.length > 0 ? Math.min(2.0, Math.max(0, rawTransitSec)) : 0;
 
         // Project where the host video should be right now
         let projectedHostTime = beacon.hostTime;
@@ -1164,12 +1169,13 @@
         }
 
         // 1. Zone A: Large Drift or Major Seek (> HARD_SEEK_THRESHOLD_S)
-        // Only hard seek if target position is actually buffered; otherwise pre-fetch target & catch up smoothly.
+        // Wait until chunks around target position are in myChunks before seeking, so we don't seek into unbuffered void.
         if (absSkewSec > CONFIG.HARD_SEEK_THRESHOLD_S) {
-            if (isTimeBuffered(elements.videoElement, projectedHostTime)) {
+            if (areChunksReadyAroundTime(projectedHostTime, 8) && (Date.now() - lastHardSeekAt > 3000)) {
                 elements.videoElement.currentTime = projectedHostTime;
                 elements.videoElement.playbackRate = 1.0;
                 currentPlayoutRate = 1.0;
+                lastHardSeekAt = Date.now();
                 hardSeekCount++;
                 syncStateStatus = 'Hard Seek Reset';
             } else {
