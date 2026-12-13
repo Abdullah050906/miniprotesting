@@ -38,21 +38,63 @@ export async function prepareFile(file, signal) {
         chunkSize: CHUNK_SIZE, totalChunks: Math.ceil(file.size / CHUNK_SIZE)
     };
     if (!validMetadata(meta)) throw Error('Select a nonempty MP4, WebM or binary file up to 1 GiB.');
-    const hashes = [];
-    for (let i = 0; i < meta.totalChunks; i += 8) {
-        signal?.throwIfAborted();
-        const block = await file.slice(i * CHUNK_SIZE, (i + 8) * CHUNK_SIZE).arrayBuffer();
-        const jobs = [];
-        for (let j = 0; j < block.byteLength; j += CHUNK_SIZE)
-            jobs.push(sha256(block.slice(j, j + CHUNK_SIZE)));
-        hashes.push(...await Promise.all(jobs));
+    // Two bounded read lanes overlap disk I/O and WebCrypto without exposing
+    // an incomplete manifest. Views avoid an extra copy of each piece.
+    const hashes=new Array(meta.totalChunks);
+    const batch=32;
+    let next=0;
+    async function lane() {
+        while (next<meta.totalChunks) {
+            signal?.throwIfAborted();
+            const start=next;
+            next+=batch;
+            const end=Math.min(start+batch,meta.totalChunks);
+            const stop=Math.min(end*CHUNK_SIZE,meta.size);
+            const block=await file.slice(start*CHUNK_SIZE,stop).arrayBuffer();
+            if (block.byteLength!==stop-start*CHUNK_SIZE) throw Error('File changed while hashing');
+            signal?.throwIfAborted();
+            await Promise.all(Array.from({length:end-start},async(_,i)=>{
+                hashes[start+i]=await sha256(new Uint8Array(block,i*CHUNK_SIZE,lengthAt(meta,start+i)));
+            }));
+        }
     }
-    if (hashes.length !== meta.totalChunks) throw Error('File changed while hashing');
+    await Promise.all([lane(),lane()]);
+    signal?.throwIfAborted();
     return {meta, hashes};
+}
+
+// One host file per cache. Sequential reads and neighboring requests from
+// different guests share a bounded read, including while it is in progress.
+export class HostReader {
+    constructor(file) {
+        this.file=file;
+        this.blocks=new Map();
+    }
+
+    async read(index) {
+        const blockSize=8*CHUNK_SIZE;
+        const start=index*CHUNK_SIZE;
+        const base=Math.floor(start/blockSize)*blockSize;
+        const length=Math.min(this.file.size-start,CHUNK_SIZE);
+        if (!Number.isSafeInteger(index) || index<0 || length<=0) throw RangeError('Invalid piece');
+        let job=this.blocks.get(base);
+        if (!job) {
+            job=this.file.slice(base,base+blockSize).arrayBuffer();
+            if (this.blocks.size>=8) this.blocks.delete(this.blocks.keys().next().value);
+            this.blocks.set(base,job);
+        }
+        try {
+            return new Uint8Array(await job,start-base,length);
+        } catch (error) {
+            if (this.blocks.get(base)===job) this.blocks.delete(base);
+            throw error;
+        }
+    }
 }
 
 // Self-identifying segments avoid pairing an unrelated binary message with a text header.
 export function frames({mediaId, requestId, index}, buffer, limit) {
+    const payload=buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
     const result = [];
     if (limit <= HEADER) throw RangeError('SCTP message limit too small');
     for (let offset = 0; offset < buffer.byteLength; offset += limit - HEADER) {
@@ -63,7 +105,7 @@ export function frames({mediaId, requestId, index}, buffer, limit) {
         view.setUint32(36, requestId);
         view.setUint32(40, index);
         view.setUint32(44, offset);
-        data.set(new Uint8Array(buffer, offset, length), HEADER);
+        data.set(payload.subarray(offset,offset+length), HEADER);
         result.push(data.buffer);
     }
     return result;
@@ -84,10 +126,13 @@ export async function receiveFrame(meta, hashes, pending, data) {
     req.bytes ??= new Uint8Array(length);
     req.bytes.set(bytes, req.offset);
     req.offset += bytes.length;
+    req.progressAt=performance.now();
+    req.firstAt??=req.progressAt;
     // A segment proves progress on this exact request, even on a slow link.
     if (req.deadline) req.deadline = Math.max(req.deadline,performance.now()+3000);
     if (req.offset !== length) return;
     req.verifying = true;
+    req.verifyAt=performance.now();
     const valid = await sha256(req.bytes) === hashes[index];
     if (pending.get(index) !== req) return;
     return {index, buffer: valid ? req.bytes.buffer : null};

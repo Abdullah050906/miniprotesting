@@ -20,7 +20,14 @@ async function chrome() {
     const file = path.join(dir,'DevToolsActivePort');
     for (let i=0;i<150;i++) {
         if (fs.existsSync(file)) {
-            const port = fs.readFileSync(file,'utf8').split(/\s/)[0];
+            let port;
+            try { port=fs.readFileSync(file,'utf8').split(/\s/)[0]; }
+            catch(error) {
+                if (!['EBUSY','ENOENT'].includes(error.code)) throw error;
+                await delay(100);
+                continue;
+            }
+            if (!/^\d+$/.test(port)) { await delay(100); continue; }
             const url = 'http://127.0.0.1:' + port;
             const version = await (await fetch(url+'/json/version')).json();
             console.log(version.Browser, url);
@@ -36,12 +43,13 @@ async function main() {
     await once(server,'listening');
     const target = process.argv.includes('--progressive') && process.env.PLAYBACK_ORIGIN;
     const args = [target || 'http://127.0.0.1:'+server.address().port, await chrome(), await chrome()];
-    const suite=['soak','startup','progressive','sync','large','eight','swarm'].find(s=>process.argv.includes('--'+s));
+    const suite=['network','recovery','performance','soak','startup','progressive','sync','large','eight','swarm'].find(s=>process.argv.includes('--'+s));
+    if (suite==='performance') args.push(process.env.TEST_MB||'100',...browsers.map(b=>b.proc.pid));
     if (suite==='swarm') args.push(await chrome(),await chrome());
     const tests=suite ? ['browser_'+suite+'.cjs'] : ['browser_binary.cjs','browser_rooms.cjs'];
     for (const test of tests) {
         const child = spawn(process.execPath,[path.join(__dirname,test),...args],
-            {stdio:'inherit',windowsHide:true,timeout:suite==='soak'?2100000:420000});
+            {stdio:'inherit',windowsHide:true,timeout:['soak','performance'].includes(suite)?2100000:420000});
         const [code] = await once(child,'exit');
         if (code !== 0) process.exitCode = 1;
         if (suite==='sync' && code===0) {

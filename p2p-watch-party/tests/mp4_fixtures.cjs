@@ -44,3 +44,17 @@ if (process.argv.includes('--soak')) {
         '-c:a','aac','-b:a','64k','-ac','2',minute]);
     ff(['-stream_loop','31','-i',minute,'-c','copy','-movflags','+faststart',path.join(root,'watch-soak.mp4')]);
 }
+
+if (process.argv.includes('--performance')) {
+    const ff = args => execFileSync(process.env.FFMPEG_PATH || 'ffmpeg',
+        ['-loglevel','error','-n',...args], {windowsHide:true,stdio:'inherit'});
+    const base = path.join(root,'base.mp4');
+    ff(['-f','lavfi','-i','testsrc2=size=640x360:rate=24','-f','lavfi','-i','sine=frequency=440',
+        '-t','24','-c:v','libx264','-preset','ultrafast','-g','24','-pix_fmt','yuv420p',
+        '-b:v','5700k','-minrate','5700k','-maxrate','5700k','-bufsize','11400k',
+        '-x264-params','nal-hrd=cbr','-c:a','aac','-b:a','96k','-ac','2',base]);
+    for (const mb of [100,500,1000]) {
+        ff(['-stream_loop','-1','-i',base,'-fs',String(mb*1000000),'-c','copy','-movflags',
+            '+faststart',path.join(root,mb+'.mp4')]);
+    }
+}

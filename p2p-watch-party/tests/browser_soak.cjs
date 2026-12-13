@@ -3,7 +3,7 @@ const fs=require('node:fs');
 const path=require('node:path');
 const {tab,tabs,errors,delay,waitFor}=require('./browser_rooms.cjs');
 const [origin,,debug]=process.argv.slice(2);
-const out=path.join(__dirname,'../../docs/PLAYBACK_SOAK.csv');
+const out=process.env.SOAK_RESULT || path.join(__dirname,'../../docs/PLAYBACK_SOAK.csv');
 const snapshot=`[performance.timeOrigin+performance.now(),localVideo.currentTime,
     localVideo.getVideoPlaybackQuality().totalVideoFrames,localVideo.playbackRate,localVideo.readyState,
     Number(telemetrySeeks.textContent),Number(localVideo.paused)]`;

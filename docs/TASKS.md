@@ -153,3 +153,5 @@ T04 through T07 and T13 now cover server clock exchange, authority, media-bound 
 2026-12-13 - T09, T12, T16 and T18 now have local Chrome evidence for priority scheduling, guest seeding, late joins, partial distribution on host loss, ten startups and a two-browser 30-minute run. See PROGRESS.md and PLAYBACK_SOAK.csv. Cross-network fairness and automatic promotion of a verified replacement host remain unverified.
 
 2026-12-13 - T14 and T15 implemented for the single-process Node signaling service. SQLite WAL, schema v1, guarded revisions, server event journal, diagnostic coalescing, live restart and browser checks are covered in PROGRESS.md. No automatic media-source restoration, multi-server coordination or physical WAN validation.
+
+Guest playback recovery and verified initialization tested locally. Original device MIME diagnosis remains open. See USER_PLAYBACK_FAILURE_REPORT.md.

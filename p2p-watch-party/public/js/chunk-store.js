@@ -2,6 +2,7 @@ export class ChunkStore {
     constructor() {
         this.chunks = new Map();
         this.owned = new Set();
+        this.prefix = 0;
     }
 
     get size() {
@@ -11,6 +12,7 @@ export class ChunkStore {
     clear() {
         this.chunks.clear();
         this.owned.clear();
+        this.prefix = 0;
     }
 
     has(index) {
@@ -30,13 +32,16 @@ export class ChunkStore {
             this.chunks.set(index, arrayBuffer);
         }
         this.owned.add(index);
+        while (this.owned.has(this.prefix)) this.prefix++;
     }
 
     addOwned(index) {
         this.owned.add(index);
+        while (this.owned.has(this.prefix)) this.prefix++;
     }
 
     delete(index) {
+        this.prefix = Math.min(this.prefix,index);
         this.chunks.delete(index);
         return this.owned.delete(index);
     }

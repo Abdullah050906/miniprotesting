@@ -95,3 +95,24 @@ test('an explicit end reaches EOF even within the normal deadband',async()=>{
     assert.equal(c.step({...input,position:89.997}).seek,90);
     assert.equal(c.step({...input,position:90,paused:true}).seek,undefined);
 });
+
+test('starvation and delayed presentation suspend correction without losing the host timeline',async()=>{
+    const c=await follower();
+    for(const flags of [{starvation:true},{decoderLate:true}]) {
+        const d=c.step({...input,position:9.5,...flags});
+        assert.equal(d.playbackRate,1);
+        assert.equal(d.seek,undefined);
+    }
+    assert.equal(c.step({...input,position:9.5}).playbackRate,1.08);
+    assert.ok(c.accept({...snapshot,sequence:3,revision:4,state:'paused',action:'pause'},'H',10000,true));
+    assert.ok(c.step({...input,buffering:true,starvation:true}).pause);
+});
+test('same revision snapshots refresh position without repeated alignment and track host speed',async()=>{
+    const c=await follower();
+    assert.ok(c.accept({...snapshot,sequence:2,rate:1.04},'H',10000,true));
+    assert.equal(c.step(input).playbackRate,1.04);
+    assert.ok(c.accept({...snapshot,sequence:3,rate:1.04},'H',10000,true));
+    const d=c.step({...input,position:9.55});
+    assert.equal(d.seek,undefined);
+    assert.equal(d.playbackRate,1.08);
+});

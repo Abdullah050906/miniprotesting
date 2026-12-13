@@ -72,3 +72,28 @@ test('bulk queue enforces byte and item caps, drains in order and cancels on clo
     assert.equal(queue.items.length,0);
     assert.equal(queue.send('closed'),false);
 });
+
+test('host read cache shares concurrent reads, bounds blocks and frames subviews exactly',async()=>{
+    const {HostReader,CHUNK_SIZE,frames,HEADER}=await transfer;
+    let reads=0;
+    const source=new Uint8Array(80*CHUNK_SIZE+5);
+    source.fill(29,CHUNK_SIZE,2*CHUNK_SIZE);
+    const file=new File([source],'source.mp4');
+    const reader=new HostReader({size:file.size,slice:(a,b)=>{reads++;return file.slice(a,b)}});
+    const [a,b]=await Promise.all([reader.read(0),reader.read(1)]);
+    assert.equal(reads,1);
+    assert.equal(a[0],0);
+    const parts=frames({mediaId:crypto.randomUUID(),index:1,requestId:1},b,16384);
+    assert.ok(parts.every(part=>new Uint8Array(part,HEADER).every(n=>n===29)));
+    for(let i=8;i<80;i+=8)await reader.read(i);
+    assert.equal((await reader.read(80)).length,5);
+    assert.equal(reader.blocks.size,8);
+    await assert.rejects(reader.read(81));
+    let attempts=0;
+    const retry=new HostReader({size:1,slice:()=>({arrayBuffer:async()=>{
+        if (++attempts===1)throw Error('read failed');
+        return new ArrayBuffer(1);
+    }})});
+    await assert.rejects(retry.read(0));
+    assert.equal((await retry.read(0)).length,1);
+});

@@ -7,7 +7,7 @@ self.addEventListener('activate', event => event.waitUntil(self.clients.claim())
 function ask(client, identity, index, signal, timeout = 4000) {
     return new Promise((resolve, reject) => {
         const {port1, port2} = new MessageChannel();
-        const timer = setTimeout(cancel, timeout);
+        const timer = setTimeout(()=>cancel('timeout'), timeout);
         function finish(value, error) {
             clearTimeout(timer);
             signal.removeEventListener('abort', cancel);
@@ -15,8 +15,8 @@ function ask(client, identity, index, signal, timeout = 4000) {
             if (error) reject(error);
             else resolve(value);
         }
-        function cancel() {
-            port1.postMessage('cancel');
+        function cancel(reason) {
+            port1.postMessage(reason==='timeout' && identity.playback ? 'timeout' : 'cancel');
             finish(null, new Error('Read cancelled or timed out'));
         }
         if (signal.aborted) return cancel();

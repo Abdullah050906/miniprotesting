@@ -10,10 +10,13 @@ export class TelemetryStore {
     }
 
     toCsv() {
+        const fields=['hostPosition','guestPosition','targetPosition','driftMs','desiredRate','bufferedSeconds',
+            'ready','buffering','seeking','blockingIndex','lastSyncMs','syncAgeMs','revision','sequence',
+            'accepted','rejected','alignmentSeeks','supplyBps','demandBps','control','routes'];
         const headers = [
             'Timestamp', 'GlobalTime', 'VideoTimeSec', 'SkewMs',
             'PlaybackRate', 'SyncStatus', 'HardSeeks', 'ChunksOwned',
-            'TotalChunks', 'PeersCount', 'RttMs', 'OffsetMs'
+            'TotalChunks', 'PeersCount', 'RttMs', 'OffsetMs', ...fields
         ];
         const rows = [headers.join(',')];
         for (const entry of this.entries) {
@@ -29,7 +32,8 @@ export class TelemetryStore {
                 entry.totalChunks,
                 entry.peersCount,
                 entry.rttMs,
-                entry.offsetMs
+                entry.offsetMs,
+                ...fields.map(key=>entry[key]??'')
             ].join(','));
         }
         return rows.join('\n');

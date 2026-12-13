@@ -1,8 +1,44 @@
-﻿import {lengthAt} from './binary-transfer.js';
+﻿import {CHUNK_SIZE,lengthAt} from './binary-transfer.js';
+
+export function initializationGap(meta,store) {
+    if (!store.hasPayload(0)) return 0;
+    if (!meta.movie) return null; // Older senders omit the index hint.
+    const {offset,size}=meta.movie;
+    for (let i=Math.floor(offset/CHUNK_SIZE); i*CHUNK_SIZE<offset+size; i++)
+        if (!store.hasPayload(i)) return i;
+    return null;
+}
+
+// Check the actual worker route before handing it to the media element.
+// Compare a bounded range against the already authenticated page buffer.
+export async function probeStream(url,meta,store,signal) {
+    const start=meta.movie?.offset ?? 0;
+    const end=Math.min(meta.size-1,start+Math.min(16,meta.movie?.size??16)-1);
+    const response=await fetch(url,{signal,headers:{Range:'bytes='+start+'-'+end}});
+    const h=response.headers;
+    const invalid=()=>Error('Invalid media response. Reload the secure page and retry.');
+    if (response.status!==206 || h.get('content-range')!=='bytes '+start+'-'+end+'/'+meta.size ||
+        h.get('content-length')!==String(end-start+1) || h.get('content-type')!=='video/mp4' ||
+        h.get('accept-ranges')!=='bytes') {
+        await response.body?.cancel();
+        if (response.status===503) throw Error('Playback worker unavailable. Retry the connection.');
+        throw invalid();
+    }
+    const bytes=new Uint8Array(await response.arrayBuffer());
+    if (bytes.length!==end-start+1) throw invalid();
+    for (let i=0;i<bytes.length;i++) {
+        const pos=start+i;
+        if (bytes[i]!==new Uint8Array(store.get(Math.floor(pos/CHUNK_SIZE)))[pos%CHUNK_SIZE])
+            throw invalid();
+    }
+    if (meta.movie && String.fromCharCode(...bytes.slice(4,8))!=='moov')
+        throw Error('Invalid MP4 movie index. Ask the host to reselect the file.');
+}
 
 export function playerStream(store, schedule) {
     const pending = new Map();
-    let meta, session, registration, cursor = 0;
+    let meta, session, registration, cursor = 0, failedRead=null;
+    let readNumber=0, probe;
     const worker = window.isSecureContext && navigator.serviceWorker;
     function connect() {
         if (!worker) throw Error('Open the HTTPS invite or localhost to enable progressive playback.');
@@ -27,21 +63,31 @@ export function playerStream(store, schedule) {
                 return finish({stale:true});
             if (index === null) return finish({size:meta.size, type:meta.type});
             if (!lengthAt(meta,index)) return finish({stale:true});
+            const order=message.playback ? ++readNumber : 0;
             if (message.playback) {
                 cursor = index;
                 if (!store.hasPayload(index) || index % 8 === 0) schedule();
             }
             if (store.hasPayload(index)) return finish(store.get(index));
             if (pending.size >= 64) return finish(null);
-            port.onmessage = () => finish();
-            pending.set(port, {index,finish,timer:setTimeout(() => finish(null),16000)});
+            function expire(value) {
+                if (order && order===readNumber && session===message.session && !store.hasPayload(index)) {
+                    failedRead=index;
+                    schedule();
+                }
+                finish(value);
+            }
+            port.onmessage = ({data}) => data==='timeout' ? expire() : finish();
+            pending.set(port, {index,finish,order,timer:setTimeout(() => expire(null),16000)});
             schedule();
         });
     }
 
     function clear() {
+        probe?.abort();
         meta = session = null;
-        cursor = 0;
+        cursor = readNumber = 0;
+        failedRead=null;
         for (const {finish} of pending.values()) finish({stale:true});
     }
 
@@ -69,12 +115,31 @@ export function playerStream(store, schedule) {
             if (onChange) worker.removeEventListener('controllerchange',onChange);
         }
         if (id !== session) return null;
-        return '/stream?' + new URLSearchParams({session,mediaId:meta.mediaId});
+        const url='/stream?' + new URLSearchParams({session,mediaId:meta.mediaId});
+        probe=new AbortController();
+        const active=probe;
+        const timeout=setTimeout(()=>active.abort(),8000);
+        try {
+            await probeStream(url,meta,store,probe.signal);
+            return id===session ? url : null;
+        } catch (error) {
+            if (id!==session) return null;
+            if (error.name==='AbortError') throw Error('Playback worker timed out. Retry over HTTPS.');
+            if (error instanceof TypeError) throw Error('Playback worker response interrupted. Retry over HTTPS.');
+            throw error;
+        } finally {
+            clearTimeout(timeout);
+        }
     }
     return {
         attach, clear,
         cursor:() => cursor,
-        wanted:() => [...new Set([...pending.values()].map(item => item.index))].reverse(),
+        failed:()=>failedRead,
+        wanted:() => {
+            const reads=[...pending.values()].sort((a,b)=>b.order-a.order).map(item=>item.index);
+            if (failedRead!==null && !store.hasPayload(failedRead)) reads.unshift(failedRead);
+            return [...new Set(reads)];
+        },
         available(index) {
             for (const waiter of pending.values())
                 if (waiter.index === index) waiter.finish(store.get(index));

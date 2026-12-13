@@ -123,7 +123,7 @@ async function run(count,loss=false){
         const host=after[0].sent,guest=after.slice(1).reduce((s,m)=>s+m.sent,0);
         const extra=host+guest-source.length*(count-1);
         const frames=after.map((m,i)=>m.frames-before[i].frames);
-        console.log({count,host,guest,extra,frames,stalls:after.map(m=>m.stalls),
+        console.log({count,host,guest,senders:after.map(m=>m.sent),extra,frames,stalls:after.map(m=>m.stalls),
             guestMs:after.slice(1).map((m,i)=>m.done-starts[i+1]),
             elapsedMs:Math.max(...after.slice(1).map(m=>m.done))-start});
         assert.ok(guest>0 && extra>=0);
@@ -135,11 +135,45 @@ async function run(count,loss=false){
     }
     for(const p of peers)await p.close();
 }
+async function disconnectSeeder(){
+    const {HEADER,CHUNK_SIZE}=await import('../public/js/binary-transfer.js');
+    const total=Math.ceil(source.length/CHUNK_SIZE);
+    const room='departure-'+Date.now();
+    const [h,s,g]=await Promise.all(profiles.slice(0,3).map(debug=>tab('/',origin,debug)));
+    for(const p of [h,s,g])await p.read('('+observe+')('+total+','+HEADER+')');
+    await h.join(room,'Source','host');
+    await s.join(room,'Seeder','guest');
+    await select(h);
+    await waitFor(()=>s.read('metrics.done>0'));
+    await h.read('hostPlayback.click()',true);
+    // Hold one response on the seed after it has already sent real data.
+    await s.read(`window.original=RTCDataChannel.prototype.send;
+        RTCDataChannel.prototype.send=function(data){
+            if(typeof data!=='string' && metrics.sent>65536 && new DataView(data).getUint32(40)>30){
+                window.lostIndex??=new DataView(data).getUint32(40);
+                if(new DataView(data).getUint32(40)===lostIndex)return;
+            }
+            return original.call(this,data);
+        }`);
+    await g.join(room,'Receiver','guest');
+    await waitFor(()=>s.read('window.lostIndex!==undefined'));
+    const lost=await s.read('lostIndex');
+    await waitFor(()=>g.read('metrics.frames>2 && !localVideo.paused'));
+    assert.equal(await g.read('store.has('+lost+')'),false);
+    await s.click('leaveRoomBtn');
+    await waitFor(()=>g.read('metrics.done>0'));
+    await verify(g,false,total,CHUNK_SIZE);
+    const before=await g.read('metrics.frames');
+    await waitFor(()=>g.read('metrics.frames>'+before+'+5'));
+    console.log('Guest seeder departure, recovered index',lost,'verified all bytes');
+    for(const p of [h,s,g])await p.close();
+}
 async function main(){
     assert.equal(new Set(profiles).size,4);
     await run(3);
     await run(4);
     await run(3,true);
+    await disconnectSeeder();
     assert.deepEqual(errors,[]);
 }
 main().catch(e=>{console.error(e,errors.slice(0,2));process.exitCode=1}).finally(async()=>{for(const p of tabs)await p.close()});

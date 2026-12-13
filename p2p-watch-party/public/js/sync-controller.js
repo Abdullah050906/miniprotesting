@@ -88,6 +88,13 @@ export class SyncController {
                 (msg.action === 'pause' && msg.state !== 'paused') ||
                 msg.revision < (this.frame?.revision ?? 0) ||
                 (msg.action !== 'snapshot' && msg.revision === this.frame?.revision)) return false;
+            // A refresh of the same revision is not another seek. Keep any
+            // unconsumed command (e.g. a seek that is waiting for metadata).
+            if (msg.action==='snapshot' && msg.revision===this.frame?.revision &&
+                msg.state===this.frame.state) {
+                this.frame=msg;
+                return true;
+            }
             // A start arriving while a seek is blocked must retain its target.
             this.pending = msg.action === 'play' && this.pending ? 'snapshot' : msg.action;
             this.resetFilter();
@@ -106,17 +113,18 @@ export class SyncController {
             playbackRate:1-Math.sign(skew)*adjustment, status:skew<0?'Catching up':'Slowing down'};
     }
 
-    step({now, position, duration, paused, seeking, buffering, activation, targetReady}) {
+    step({now, position, duration, paused, seeking, buffering, activation, targetReady, starvation=false, decoderLate=false}) {
         const frame = this.frame;
         const idle = status => ({status,playbackRate:1});
         if (!frame || now-frame.sentAt>2000 || frame.sentAt-now>250) return idle('Waiting for host');
         const target = projectedPosition(frame,now,duration);
         const skew = position-target;
         const stopped = frame.state === 'paused';
+        const base=clamp(frame.rate,1-this.limit,1+this.limit);
         const hold = status => ({...idle(status),pause:stopped && !paused});
         if (seeking || buffering || activation || !Number.isFinite(duration) || !Number.isFinite(position)) {
             this.resetFilter();
-            return hold(activation?'Enable playback':seeking?'Seeking':'Buffering');
+            return hold(activation?'Enable playback':seeking?'Seeking':starvation?'Network starvation':'Buffering');
         }
         const action = this.pending;
         this.pending = null;
@@ -129,6 +137,10 @@ export class SyncController {
         }
         if (stopped) return hold('Paused');
         if (paused) return {...idle('Starting'),play:true};
+        if (starvation || decoderLate) {
+            this.resetFilter();
+            return {...idle(starvation?'Network starvation':'Frame delay'),skew};
+        }
         this.errors.push(skew);
         if (this.errors.length > 3) this.errors.shift();
         const filtered = median(this.errors);
@@ -136,7 +148,7 @@ export class SyncController {
             Math.sign(filtered)!==Math.sign(skew) || (this.locked && Math.abs(filtered)<this.deadband+0.01)) {
             this.locked = true;
             this.errors = [];
-            return {...idle('In sync'),skew};
+            return {status:'In sync',playbackRate:base,skew};
         }
         this.locked = false;
         if (Math.abs(skew)>this.threshold && Math.abs(filtered)>this.threshold &&
@@ -146,6 +158,7 @@ export class SyncController {
             return {...idle('Resynchronizing'),seek:target,corrective:true,skew};
         }
         // Gain of 0.35/s gives useful convergence at small errors; saturate at +/-8%.
-        return {skew,...this.evaluate(filtered,0.35)};
+        const result=this.evaluate(filtered,0.35);
+        return {skew,...result,playbackRate:clamp(base+(result.playbackRate-1),1-this.limit,1+this.limit)};
     }
 }
