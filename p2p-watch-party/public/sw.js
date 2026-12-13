@@ -1,188 +1,115 @@
-/**
- * Progressive Video Stream Service Worker
- * Intercepts /stream requests and satisfies HTTP 206 Partial Content / 200 OK
- * from memory or notifies the P2P swarm scheduler to prioritize requested byte ranges.
- */
+﻿import {byteRange} from './js/byte-range.js';
+import {CHUNK_SIZE, MAX_SIZE} from './js/binary-transfer.js';
 
-const fileChunks = new Map();
-let totalChunksExpected = 0;
-let totalFileSize = 0;
-let mimeType = 'video/mp4';
-const CHUNK_SIZE = 64 * 1024; // 64 KB
+self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
+self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
 
-self.addEventListener('install', (e) => {
-    self.skipWaiting();
-});
-
-self.addEventListener('activate', (e) => {
-    e.waitUntil(self.clients.claim());
-});
-
-self.addEventListener('message', (event) => {
-    const msg = event.data;
-    if (!msg) return;
-
-    if (msg.type === 'INIT') {
-        fileChunks.clear();
-        totalChunksExpected = msg.totalChunks;
-        mimeType = msg.mimeType || 'video/mp4';
-        totalFileSize = msg.totalSize || (totalChunksExpected * CHUNK_SIZE);
-    } else if (msg.type === 'CHUNK') {
-        fileChunks.set(msg.index, msg.chunk);
-    } else if (msg.type === 'CLEAR') {
-        fileChunks.clear();
-        totalChunksExpected = 0;
-        totalFileSize = 0;
-    }
-});
-
-async function notifyClientsToPrioritize(startChunk, endChunk) {
-    const clients = await self.clients.matchAll({ includeUncontrolled: true, type: 'window' });
-    for (const client of clients) {
-        client.postMessage({
-            type: 'PRIORITIZE_RANGE',
-            startChunk,
-            endChunk
-        });
-    }
-}
-
-// The owning page retains verified pieces throughout playback, including worker restarts.
-async function readPagePiece(client, index) {
-    const { port1, port2 } = new MessageChannel();
-    try {
-        return await new Promise((resolve, reject) => {
-            const timeout = setTimeout(() => reject(new Error('Player page unavailable')), 15000);
-            port1.onmessage = event => { clearTimeout(timeout); resolve(event.data); };
-            client.postMessage({ type: 'READ_PIECE', index }, [port2]);
-        });
-    } finally {
-        port1.close();
-    }
-}
-
-async function servePageStream(event, url) {
-    const client = await self.clients.get(event.clientId);
-    if (!client) return new Response('Player page unavailable', { status: 503 });
-    const size = Number(url.searchParams.get('size'));
-    const range = event.request.headers.get('Range');
-    let start = 0;
-    let end = size - 1;
-    if (range) {
-        const match = /^bytes=(\d*)-(\d*)$/.exec(range);
-        if (!match || (!match[1] && !match[2])) return new Response(null, {status:416});
-        if (match[1]) {
-            start = Number(match[1]);
-            if (match[2]) end = Math.min(end, Number(match[2]));
-        } else start = Math.max(0, size - Number(match[2]));
-    }
-    if (!Number.isSafeInteger(size) || start > end || start >= size) {
-        return new Response(null, { status:416, headers:{'Content-Range':'bytes */' + size} });
-    }
-    let cursor = start;
-    let cancelled = false;
-    const body = new ReadableStream({
-        async pull(controller) {
-            const index = Math.floor(cursor / CHUNK_SIZE);
-            while (!cancelled) {
-                const piece = await readPagePiece(client, index);
-                if (cancelled) return;
-                if (!piece) {
-                    await new Promise(resolve => setTimeout(resolve, 40));
-                    continue;
-                }
-                const offset = cursor % CHUNK_SIZE;
-                const length = Math.min(piece.byteLength - offset, end - cursor + 1);
-                if (length <= 0) throw new Error('Invalid media piece length');
-                controller.enqueue(new Uint8Array(piece, offset, length));
-                cursor += length;
-                if (cursor > end) controller.close();
-                return;
-            }
-        },
-        cancel() { cancelled = true; }
-    });
-    const headers = {
-        'Accept-Ranges':'bytes', 'Cache-Control':'no-store', 'Content-Length':String(end - start + 1),
-        'Content-Type':url.searchParams.get('type') || 'video/mp4'
-    };
-    if (range) headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + size;
-    return new Response(body, {status:range ? 206 : 200, headers});
-}
-self.addEventListener('fetch', (event) => {
-    const url = new URL(event.request.url);
-    if (url.pathname === '/stream') {
-        if (url.searchParams.has('size')) {
-            event.respondWith(servePageStream(event, url));
-            return;
+function ask(client, identity, index, signal, timeout = 4000) {
+    return new Promise((resolve, reject) => {
+        const {port1, port2} = new MessageChannel();
+        const timer = setTimeout(cancel, timeout);
+        function finish(value, error) {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', cancel);
+            port1.close();
+            if (error) reject(error);
+            else resolve(value);
         }
-        const rangeHeader = event.request.headers.get('range');
+        function cancel() {
+            port1.postMessage('cancel');
+            finish(null, new Error('Read cancelled or timed out'));
+        }
+        if (signal.aborted) return cancel();
+        signal.addEventListener('abort', cancel, {once:true});
+        port1.onmessage = event => finish(event.data);
+        try {
+            client.postMessage({type:'STREAM_READ', ...identity, index}, [port2]);
+        } catch (error) {
+            finish(null, error);
+        }
+    });
+}
 
-        event.respondWith(new Promise(async (resolve) => {
-            // Wait up to 10 seconds for initial metadata if needed
-            let waitAttempts = 0;
-            while (totalFileSize === 0 && waitAttempts < 100) {
-                await new Promise(r => setTimeout(r, 100));
-                waitAttempts++;
-            }
+const failure = (status, headers = {}) => new Response(null, {status, headers:{
+    'Cache-Control':'no-store','Content-Length':'0',...headers
+}});
 
-            if (totalFileSize === 0) {
-                return resolve(new Response('Stream not initialized', { status: 503 }));
-            }
-
-            let start = 0;
-            let end = totalFileSize - 1;
-
-            if (rangeHeader) {
-                const parts = rangeHeader.replace(/bytes=/, '').split('-');
-                start = parseInt(parts[0], 10);
-                if (parts[1]) {
-                    end = parseInt(parts[1], 10);
-                }
-            }
-
-            // Bound end
-            if (end >= totalFileSize) {
-                end = totalFileSize - 1;
-            }
-
-            const startChunk = Math.floor(start / CHUNK_SIZE);
-            const endChunk = Math.floor(end / CHUNK_SIZE);
-
-            // Signal main thread to schedule chunks in this range urgently
-            notifyClientsToPrioritize(startChunk, Math.min(startChunk + 10, totalChunksExpected - 1));
-
-            let currentByte = start;
-            let cancelled = false;
-            const stream = new ReadableStream({
-                async pull(controller) {
-                    const index = Math.floor(currentByte / CHUNK_SIZE);
-                    while (!fileChunks.has(index) && !cancelled) {
-                        await notifyClientsToPrioritize(index, index);
-                        await new Promise(resolveWait => setTimeout(resolveWait, 200));
-                    }
-                    if (cancelled) return;
-                    const chunk = fileChunks.get(index);
-                    const offset = currentByte % CHUNK_SIZE;
-                    const length = Math.min(chunk.byteLength - offset, end - currentByte + 1);
-                    controller.enqueue(new Uint8Array(chunk, offset, length));
-                    currentByte += length;
-                    if (currentByte > end) controller.close();
-                },
-                cancel() { cancelled = true; }
-            });
-            const headers = {
-                'Content-Type': mimeType,
-                'Accept-Ranges': 'bytes',
-                'Content-Range': `bytes ${start}-${end}/${totalFileSize}`,
-                'Content-Length': String(end - start + 1),
-                'Cache-Control': 'no-cache'
-            };
-
-            resolve(new Response(stream, {
-                status: rangeHeader ? 206 : 200,
-                headers: headers
-            }));
-        }));
+async function stream(event, url) {
+    const {request} = event;
+    if (!['GET','HEAD'].includes(request.method)) return failure(405, {Allow:'GET, HEAD'});
+    const identity = {session:url.searchParams.get('session'), mediaId:url.searchParams.get('mediaId'), playback:request.destination === 'video'};
+    if (!identity.session || !identity.mediaId) return failure(404);
+    const client = event.clientId && await self.clients.get(event.clientId);
+    if (!client) return failure(503);
+    const abort = new AbortController();
+    const stop = () => abort.abort();
+    request.signal.addEventListener('abort', stop, {once:true});
+    if (request.signal.aborted) stop();
+    function cleanup() {
+        request.signal.removeEventListener('abort', stop);
+        stop();
     }
+    let streaming = false;
+    try {
+        const meta = await ask(client, identity, null, abort.signal);
+        if (meta?.stale) return failure(410);
+        if (meta?.type !== 'video/mp4' || !Number.isSafeInteger(meta.size) ||
+            meta.size < 1 || meta.size > MAX_SIZE) return failure(503);
+        const range = byteRange(request.headers.get('Range'), meta.size);
+        if (!range) return failure(416, {'Content-Range':'bytes */'+meta.size,'Accept-Ranges':'bytes'});
+        const {start,end,status} = range;
+        const headers = {'Content-Type':meta.type,'Accept-Ranges':'bytes','Cache-Control':'no-store',
+            'Content-Length':String(end-start+1)};
+        if (status === 206) headers['Content-Range'] = 'bytes '+start+'-'+end+'/'+meta.size;
+        if (request.method === 'HEAD') return new Response(null,{status,headers});
+        let cursor = start;
+        async function read() {
+            const index = Math.floor(cursor / CHUNK_SIZE);
+            // Chrome may not forward aborts before response headers. Bound that wait
+            // independently and explicitly cancel the owning page's priority request.
+            const timeout = request.destination === 'video' ? 15000 : 4000;
+            const result = await ask(client, identity, index, abort.signal, timeout);
+            if (result?.stale) return null;
+            const expected = Math.min(CHUNK_SIZE, meta.size - index*CHUNK_SIZE);
+            if (!(result instanceof ArrayBuffer) || result.byteLength !== expected)
+                throw Error('Verified piece unavailable');
+            const offset = cursor % CHUNK_SIZE;
+            return new Uint8Array(result,offset,Math.min(expected-offset,end-cursor+1));
+        }
+        // Resolve the first piece before committing headers. Later failures must error
+        // the body rather than silently returning a shorter successful range.
+        let first = await read();
+        if (!first) return failure(410);
+        const body = new ReadableStream({
+            async pull(controller) {
+                try {
+                    const bytes = first || await read();
+                    first = null;
+                    if (!bytes || abort.signal.aborted) throw Error('Stream expired');
+                    controller.enqueue(bytes);
+                    cursor += bytes.byteLength;
+                    if (cursor > end) {
+                        controller.close();
+                        cleanup();
+                    }
+                } catch (error) {
+                    controller.error(error);
+                    cleanup();
+                }
+            },
+            cancel:cleanup
+        });
+        streaming = true;
+        return new Response(body, {status,headers});
+    } catch {
+        return failure(503, {'Retry-After':'1'});
+    } finally {
+        if (!streaming) cleanup();
+    }
+}
+
+self.addEventListener('fetch', event => {
+    const url = new URL(event.request.url);
+    if (url.origin === self.location.origin && url.pathname === '/stream')
+        event.respondWith(stream(event,url));
 });

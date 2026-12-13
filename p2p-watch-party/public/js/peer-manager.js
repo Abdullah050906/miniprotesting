@@ -27,9 +27,11 @@ export function createPeerRecord(peerId, role, displayName) {
         bytesSent: 0,
         bytesReceived: 0,
         chunksSeeded: 0,
-        queuedPieces: new Set(),
-        sendQueue: [],
-        isBackpressured: false
+        seen: new Set(),
+        serving: new Set(),
+        outgoing: new Map(),
+        windowSize: 3,
+        ready: false
     };
 }
 

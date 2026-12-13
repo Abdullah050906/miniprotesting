@@ -59,7 +59,16 @@ test('Live signaling admission, routing, departure and recovery', { timeout: 120
     host.send(join);
     assert.equal((await host.receive('JOINED_ROOM')).hostEpoch,1);
     assert.equal(live.peers.size,4);
+    const more = await Promise.all(Array.from({length:4}, connect));
+    for (const peer of more) peer.send(join);
+    await Promise.all(more.map(peer => peer.receive('JOINED_ROOM')));
+    assert.equal(live.peers.size,8);
     await denied(extra,join,'ROOM_FULL');
+    for (const peer of more) {
+        peer.send({type:'LEAVE_ROOM'});
+        await peer.receive('LEFT_ROOM');
+    }
+    assert.equal(live.peers.size,4);
     const signal = {type:'SIGNAL',version:1,roomId:'a',target:b.clientId,payload:{reconnect:true}};
     await denied(host,{...signal,roomId:'b'},'ROOM_MISMATCH');
     await denied(host,{...signal,target:other.clientId},'TARGET_UNAVAILABLE');
@@ -69,7 +78,9 @@ test('Live signaling admission, routing, departure and recovery', { timeout: 120
     host.send({type:'ROOM_CHAT',sender:'Mallory',text:'hello'});
     assert.equal((await b.receive('ROOM_CHAT')).sender,'Alice');
     other.send({type:'NTP_PING',t1:123});
-    assert.equal((await other.receive('NTP_PONG')).t1,123);
+    const clock = await other.receive('NTP_PONG');
+    assert.equal(clock.t1,123);
+    assert.ok(clock.t3 >= clock.t2);
     assert.ok(!other.messages.some(m => ['SIGNAL','ROOM_CHAT','HOST_CHANGED'].includes(m.type)));
     host.socket.terminate();
     const change = await b.receive('HOST_CHANGED');

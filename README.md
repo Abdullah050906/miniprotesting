@@ -14,15 +14,16 @@ Collaborative web-based watch parties typically rely on centralized cloud media 
 This project upgrades the baseline application into a decentralized, multi-user WebRTC mesh platform addressing the three critical research gaps identified in literature:
 
 1. **Gap 1: Seamless Playback Drift Correction Without User Disruption** (*Boronat et al. 2021 [8], Montagud et al. 2018 [12]*)  
-   **Solution:** Built a **Predictive Playout Rate-Stretching Controller (Adaptive Media Playout - AMP)** that dynamically micro-tunes `video.playbackRate` within a safe $\pm 8\%$ margin ($0.92\times - 1.08\times$) for small to moderate drift ($30\text{ ms} \le |\text{drift}| \le 1000\text{ ms}$), completely eliminating video stutter and audio pops. Hard seeks are reserved strictly for large jumps ($> 1000\text{ ms}$).
+   **Solution:** Built a **Predictive Playout Rate-Stretching Controller (Adaptive Media Playout - AMP)** that dynamically micro-tunes `video.playbackRate` within a safe $\pm 8\%$ margin ($0.92\times - 1.08\times$) for small to moderate drift ($30\text{ ms} \le |\text{drift}| \le 1000\text{ ms}$). Hard seeks are reserved strictly for large jumps ($> 1000\text{ ms}$).
 
 2. **Gap 2: Preventing Big File Transfers from Delaying Real-Time Messages** (*Islam et al. 2022 [4], Weinrank et al. 2021 [7]*)  
-   **Solution:** Architected **Dual WebRTC DataChannels**:
-   - `sync-stream`: Low-latency, unordered and unreliable SCTP channel (`ordered: false, maxRetransmits: 0`) dedicated exclusively to time-critical playback beacons and control packets.
+   **Solution:** The app uses three WebRTC data channels.
+   - `sync-stream`: Low-latency, unordered and unreliable SCTP channel (`ordered: false, maxRetransmits: 0`) for timestamped beacons.
+   - `control-stream` delivers ordered, reliable playback commands and snapshots. All participants must reload after updating.
    - `bulk-stream`: Reliable SCTP channel for chunk exchange with explicit **backpressure flow control** (monitoring `RTCDataChannel.bufferedAmount` against high/low watermarks: $256\text{ KB}$ and $64\text{ KB}$) to eliminate browser buffer bloat.
 
 3. **Gap 3: Accurate Time Alignment Across Browsers** (*Montagud et al. 2018 [12], Mahmoud & Abozariba 2025 [2]*)  
-   **Solution:** Implemented a lightweight **NTP-over-WebSocket protocol** estimating Round-Trip Time (RTT) and clock offset with rolling median outlier filtering, providing sub-millisecond global time consensus across heterogeneous physical devices.
+   **Solution:** Implemented a lightweight **NTP-over-WebSocket protocol** estimating Round-Trip Time (RTT) and clock offset with rolling median outlier filtering, using the median of low-delay samples. Network asymmetry can bias the estimate.
 
 ---
 
@@ -32,7 +33,7 @@ This project upgrades the baseline application into a decentralized, multi-user 
 | :--- | :--- | :--- | :--- |
 | **Room Partitioning** | No room isolation; all connected users dumped into one global swarm. | `server.js` maintained a single flat `clients = new Set()`. | Implemented room partitioning with `roomId`, room hosts, guest tracking, and dynamic host failover (`HOST_CHANGED`). |
 | **Clock Alignment** | Clocks assumed identical; drift up to 50 $\mu\text{s/s}$ caused continuous desynchronization. | No global time reference; relying purely on local browser `Date.now()`. | Added NTP ping-pong (`NTP_PING` / `NTP_PONG`) over WebSocket with moving median filter for clock offset and RTT. |
-| **Channel Contention** | Heavy video chunks blocked playback sync packets (Head-of-Line blocking). | Single data channel `swarm-stream` (`ordered: true`) carried both chunks and control packets. | Separated into Dual DataChannels: `sync-stream` (unordered/unreliable UDP-style) and `bulk-stream` (reliable TCP-style). |
+| **Channel Contention** | Heavy video chunks blocked playback sync packets (Head-of-Line blocking). | Single data channel `swarm-stream` (`ordered: true`) carried both chunks and control packets. | Separate sync, control and bulk streams share the same network connection. |
 | **Buffer Management** | Unchecked sending caused send queue to balloon, leading to buffer bloat and tab crashes. | Chunks sent without inspecting `bufferedAmount`. | Implemented backpressure queue with $256\text{ KB}$ high watermark and `onbufferedamountlow` drain callback at $64\text{ KB}$. |
 | **Playout Sync** | Video stuttered and popped audio on every drift adjustment. | Reactive hard-seeking on play/pause/seek events; no continuous drift correction. | Implemented Proportional Rate-Stretching ($0.92\times - 1.08\times$) with $30\text{ ms}$ deadband and $1000\text{ ms}$ hard-seek ceiling. |
 | **File Seeding** | Host-only download; guests did not seed chunks to other guests. | Sequential download loop without piece announcement or multi-peer request scheduling. | Implemented BitTorrent-style piece bitmap, `HAVE_PIECE` broadcasts, Adler-32 integrity verification, and Rarest-First scheduling. |
@@ -68,7 +69,9 @@ This project upgrades the baseline application into a decentralized, multi-user 
                                         PeerConnection (STUN/TURN)
                                   
                                   Channel 1: 'sync-stream' (Unordered, UDP)
-                                  -> High-frequency SYNC_BEACON & controls
+                                  -> High-frequency SYNC_BEACON
+                                  Channel 3: control-stream (ordered, reliable)
+                                  -> PLAY_CONTROL and snapshot requests
                                   
                                   Channel 2: 'bulk-stream' (Ordered, Backpressure)
                                   -> Torrent Chunks, HAVE_PIECE, Adler32
@@ -76,7 +79,9 @@ This project upgrades the baseline application into a decentralized, multi-user 
 
 ---
 
-## 4. Empirical Evaluation & Benchmark Results
+## 4. Simulated benchmarks
+
+For measured local browser drift, run `node tests/run_binary.cjs --sync` with the MP4 fixtures described below. Set SYNC_RESULTS to an output JSON path to retain paired time samples. See docs/PROGRESS.md for the environment and convergence definition.
 
 The system includes automated reproducible benchmarks comparing the naive baseline against our improved architecture under simulated network jitter ($65\text{ ms}$ with ping spikes) and clock drift ($30\text{ ppm}$):
 
@@ -120,12 +125,23 @@ The server will start at: `http://localhost:3000`
 
 ## 6. Multi-Device & Cross-Network Usage
 
-### Scenario A: Same Local Wi-Fi Network
-1. Find your host computer's local IP address (`ipconfig` on Windows or `ifconfig` on macOS/Linux, e.g., `192.168.1.15`).
-2. On Host device, open: `http://192.168.1.15:3000`
-3. Enter Room ID (e.g., `movie-night`) and click **Host Room**.
-4. On Guest devices (laptops, smartphones, tablets) connected to the same Wi-Fi, open: `http://192.168.1.15:3000/?room=movie-night`
-5. Click **Join as Guest**. The devices will connect directly via WebRTC peer connection!
+### Progressive MP4 playback on multiple devices
+
+Use localhost or loopback only when both browsers run on the server machine. On other devices, including the same Wi-Fi, open the app through **HTTPS with a trusted certificate** and secure WebSocket forwarding. A plain HTTP LAN address cannot register the player service worker. Localhost on a phone points to the phone itself.
+
+1. Start the server. For a temporary public demo with Cloudflare Tunnel installed, run `cloudflared tunnel --url http://localhost:3000`. Anyone with the public address can open the app. Stop the tunnel after use.
+2. Open the HTTPS URL on the host, create a room and use **Share Room**. Guests must open the full HTTPS invitation, including its fragment. Refresh existing tabs after updating the worker.
+3. Select a compatible MP4 (up to 1 GiB). The host hashes the file first. Guests can begin after receiving a playable verified prefix. Select **Enable synchronized playback** if prompted. If playback stalls, check that a source is online and select **Retry playback**. A tunnel carries signaling, not peer media.
+
+The verified Chrome fixtures use H.264 video at 640x360 and 24 fps with one-second keyframe spacing. They include 2- and 48-second fast-start MP4s with stereo AAC, a 48-second MP4 with its movie index at the end and a 48-second silent MP4. Other ordinary MP4s are checked by the host browser and require compatible decoders on each guest. For broad compatibility use H.264 with optional AAC audio. WebM and fragmented MP4 are outside this playback profile. BIN remains a separate transfer-only option.
+
+From the app directory with FFmpeg (libx264 and AAC) on PATH, run `node tests/mp4_fixtures.cjs`. Set MP4_FIXTURES to the printed directory, then run `node tests/run_binary.cjs --progressive`. FFMPEG_PATH and CHROME_PATH can override the executable paths. The regression uses independent disposable Chrome profiles on loopback. It holds back media beyond 2 MiB and checks presented frames while the transfer is incomplete.
+
+### Large video playback
+
+The percentage counts all verified chunks. The buffered-seconds display estimates continuous playable time from the current position. A seek can require a missing chunk even at high download percentages. Keep the source and faster guests connected so they can upload verified pieces to slower devices. After a prolonged stall the player can reopen the stream without clearing the verified store. Use Retry playback if automatic recovery is exhausted.
+
+For a large test, generate fixtures with `node tests/mp4_fixtures.cjs --large`, set MP4_FIXTURES to the printed directory and run `node tests/run_binary.cjs --large`. This uses one host and four local guests with injected request delays. It needs enough RAM for four in-memory copies plus Chrome and media buffers.
 
 ### Scenario B: Across Different Networks (NAT / Firewalls / Cellular)
 1. The application includes public Google and Twilio STUN servers (`stun:stun.l.google.com:19302`) and OpenRelay TURN fallback (`turn:openrelay.metered.ca:80`).

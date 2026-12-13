@@ -1,11 +1,39 @@
 # Communication Protocol
 
+## Large-video delivery update, 2026-12-13
+
+For video, each guest requests at most 12 pieces per source and 24 across the mesh. Binary transfers retain a 12-piece aggregate limit. The worker reports the current playback read cursor to its owning page. Outstanding reads precede startup and MP4 index pieces, then contiguous prefetch in 48-piece groups. Within each group guests favor verified copies on other viewers, then request different index subsets based on sorted viewer IDs. The assignment is a preference. A single remaining source can supply all pieces. After a seek, skipped content is backfilled by rarity with different first choices for each viewer.
+
+Source selection accounts for outstanding work, response latency, recent timeouts and available verified copies. Progress on an identified binary segment extends its deadline. Availability announcements batch for 25 ms. Each uploader visits pending receivers in round-robin order with four concurrent reads total and up to three active responses per receiver. The sender prioritizes player demand inside each queue and bypasses congested channels. Older peers can ignore the optional request priority field. The existing SHA-256 and media generation checks still gate storage and seeding.
+
+A guest stuck seeking or buffering for 17 seconds can reopen the same media from verified page storage when new pieces arrive. Up to two automatic recovery attempts are allowed before manual retry, reset on resumed progress. The player requests a fresh timeline after recovery. A missing source, insufficient upload bandwidth or incompatible codec can still prevent playback.
+
+
+## Implemented clock and playback synchronization, 2026-12-13
+
+NTP_PING carries a unique pending t1 from performance.timeOrigin + performance.now(). Server arrival t2 and reply t3 use epoch milliseconds. At receipt t4 the client subtracts server processing from RTT and uses the symmetric four-timestamp offset. A legacy reply without t3 uses t2 for both server stamps. Nine samples are retained, with medians over up to five lowest-delay samples. Reordered, implausible and high-delay samples are discarded. Network asymmetry remains an error source.
+
+The initiator opens ordered reliable control-stream with the playback-v1 protocol alongside the existing lossy sync-stream. Both peers must run this version. PLAY_CONTROL carries play, pause, seek or snapshot. SYNC_REQUEST asks the current host for a snapshot after connection or stale state. Each host frame includes version, roomId, mediaId, hostEpoch, sequence, revision, sentAt, position, rate and state. Sequence increases across packets. Revision changes for critical transitions. Beacons may update only an already established matching revision and state. The receiving peer record must match the signaling host. Samples over two seconds old or more than 250 ms in the future are ignored. Losing authority pauses playback and resets the controller. Membership promotion policy remains unchanged.
+
+The controller projects position in seconds and applies a three-sample median and proportional gain of 0.35 per second, capped at 8 percent. The 30 ms deadband uses a 10 ms release margin. Corrective seeks require sustained drift greater than one second, buffered target data and a three-second cooldown. Commanded seeks and initial timeline alignment are distinct from corrective seeks. The adapter suspends correction during seeking, buffering and autoplay activation.
+
+
+## Implemented binary transfer (2026-12-13)
+
+The existing ordered, reliable WebRTC `bulk-stream` exchanges `BULK_HELLO` with version 1, room ID, 65536-byte chunk size and maximum frame size. Both ends must support the handshake and at least 16 KiB messages. There is no fallback to unchecked legacy chunks. The smaller advertised frame limit applies. The WebSocket carries no file data or hashes.
+
+Only the current signaling host's peer connection can supply METADATA and HASHES. The WebRTC connection authenticates the source within this room's signaling trust model. No portable signature is issued. Metadata binds a fresh UUID mediaId, filename, MIME type, size, chunk size and count. Files must be nonempty and at most 1 GiB. The host hashes the file before announcement, in batches of eight chunks. HASHES pages carry the media ID, aligned start index and up to 128 SHA-256 digests in lowercase hex. Guests accept only exact page lengths and cannot overwrite accepted hashes. The guest requests only pieces with known hashes.
+
+REQUEST_CHUNK includes mediaId, index and a positive uint32 requestId. Each response segment starts with 36 ASCII bytes for the media UUID followed by big-endian uint32 request ID, chunk index and byte offset, then payload. Ordered contiguous segments must fill exactly the expected chunk length. The guest verifies the digest before storage or advertisement. The last piece can be short. Duplicate, unsolicited, stale and out-of-order frames do not advance the request. A new request ID invalidates delayed responses to earlier attempts.
+
+Each peer has up to 12 outstanding requests and 12 active responses. The application queue caps at 2 MiB and 1024 frames. The browser send buffer uses 1 MiB and 256 KiB high and low watermarks. Request deadlines start at three seconds and increase up to 15 seconds, checked on scheduler ticks. The expanded mesh uses 16 KiB transport frames for the same 64 KiB chunks. Each receiver caps outstanding work at 12 across all peers, initially requests up to three pieces per source, decreases concurrency on failure and increases it on verified delivery. Retries rotate sources, extend deadlines to 15 seconds and add a five-second cooldown after five failures. GET_HAVE requests inventory after metadata arrives and HAVE_CHUNKS batches new availability every 25 ms. Channel closure clears pending work. Reconnection reannounces availability while preserving verified chunks for the same media.
+
 ## Implemented room and signaling contract (2026-12-12)
 
 The browser sends v1 requests with a connection-local `messageId`, `type`, `roomId` and object `payload`. A create request can omit the room ID to generate one. Room names are case-insensitive and contain up to 64 letters, digits, underscores or hyphens. The server assigns a fresh peer UUID per connection. WELCOME advertises the supported version. Server replies retain their flat message shapes for current consumers.
 
 - CREATE_ROOM creates an unoccupied name and returns ROOM_CREATED followed by JOINED_ROOM. JOIN_ROOM admits a guest with a room-scoped invite or consumes a disconnected member's resume token. Duplicate admission on the same socket returns its current membership. Switching rooms requires leaving first.
-- GET_INVITE returns the current guest capability and renews it after its 15-minute expiry. Share Room puts it in the URL fragment. The room ID alone cannot admit a guest. Four sockets can occupy a room.
+- GET_INVITE returns the current guest capability and renews it after its 15-minute expiry. Share Room puts it in the URL fragment. The room ID alone cannot admit a guest. The expanded room limit is eight sockets including the host (2026-12-13).
 - ROOM_PEERS carries roles, host ID, host epoch and membership version. The server derives chat sender names and relay sender IDs. SIGNAL_OFFER, SIGNAL_ANSWER and SIGNAL_ICE carry a target and their corresponding description or candidate in the payload. Legacy flat SIGNAL, clock and chat messages use the same membership and validation checks where applicable. Reconnect and ICE-restart requests use SIGNAL.
 - LEAVE_ROOM acknowledges with LEFT_ROOM. Unexpected closure removes the socket immediately and allows a single-use resume for 15 seconds. The tab keeps its resume token in session storage across reloads. It grants re-entry with a fresh peer ID, never the previous role. A disconnected last member can resume the otherwise empty room within that window.
 - Before media selection the earliest remaining member becomes host. Departure of the current host increments the epoch. MEDIA_ACTIVE records the current host's file selection without sending file details or bytes. After media selection, host departure sets the host ID to null because verified media-source eligibility is unavailable.
@@ -228,7 +256,7 @@ Reject:
 
 Initial configurable limits (to be measured/reviewed before release):
 
-- room: maximum 4 participants;
+- room: maximum 8 participants including the host;
 - WebSocket JSON message: maximum 64 KiB;
 - control/sync JSON: maximum 16 KiB;
 - chunk: nominal 64 KiB, segmentation bounded by negotiated `maxMessageSize`;

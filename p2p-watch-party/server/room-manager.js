@@ -39,7 +39,7 @@ class RoomManager {
                 if (data.inviteToken !== room.inviteToken) return 'INVALID_INVITE';
                 if (Date.now() >= room.expiresAt) return 'EXPIRED_INVITE';
             }
-            if (room.peers.size >= 4) return 'ROOM_FULL';
+            if (room.peers.size >= 8) return 'ROOM_FULL';
         }
         clearTimeout(room.resumes.get(data.resumeToken));
         room.resumes.delete(data.resumeToken);

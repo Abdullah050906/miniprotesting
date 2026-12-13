@@ -1,5 +1,14 @@
 # Dependency-Ordered Implementation Backlog
 
+2026-12-13 ? Large-video work for T09?T12 now includes contiguous prefetch, per-receiver upload queues, guest seeding, skipped-range backfill and seek recovery. Run node tests/mp4_fixtures.cjs --large, set MP4_FIXTURES to its output directory and run node tests/run_binary.cjs --large. Set TEST_LONG_STALL=1 with --progressive for a delayed range beyond the worker timeout. Physical network testing remains open.
+
+
+2026-12-13 ? T11 and the progressive MP4, activation and replacement portions of T12 have desktop Chrome coverage. See PROGRESS.md for measured results and limitations. The verified MP4 profile includes silent files and files with trailing movie indexes. Wider format, late-join and physical-device acceptance remain separate.
+
+2026-12-13 ? User-requested capacity extension to eight people including the host. T09/T19 now have a local eight-session video recovery test. Physical network measurements, a 30-minute soak and verified managed TURN coverage remain open.
+
+2026-12-13 — The two-peer portions of T08–T10 now use host-supplied SHA-256 hash pages, identified requests, segmented responses and bounded queues. See PROGRESS.md for local verification. Multi-peer availability revisions, independent manifest signatures, the reconnect soak and the wider acceptance matrix remain open.
+
 Room management and WebSocket signaling were assigned on 2026-12-12. The WebSocket portions of T02 and T03 and the room-authority transition from T16 are implemented. T04 playback sequencing, verified media-source promotion, durable recovery and the other backlog items have separate acceptance criteria. See [the verification record](PROGRESS.md).
 
 Tasks are intentionally small. Implement in dependency order, preserving green tests before advancing. Requirements refer to `PRD.md` and `ACCEPTANCE_CRITERIA.md`.
@@ -136,3 +145,9 @@ Tasks are intentionally small. Implement in dependency order, preserving green t
 - **Scope:** Add/run repeatable four-participant capacity, recovery fault, and server-media-byte instrumentation; do not expand beyond approved room cap.
 - **Acceptance:** Test report demonstrates room capacity, recovery within 15 seconds or explicit failure state, and zero video/audio payload bytes through the signaling server.
 - **Verification:** Browser/device matrix, bounded disconnect/restore tests, and server/network packet capture with fixture metadata.
+
+## Clock and predictive control update, 2026-12-13
+
+T04 through T07 and T13 now cover server clock exchange, authority, media-bound timeline sequencing, reliable playback actions, beacon filtering and bounded correction. Short controlled measurements and limitations are in PROGRESS.md and SYNC_MEASUREMENTS.csv. The 30-minute multi-device run, verified media-host promotion and the separate large-file transfer investigation remain open.
+
+2026-12-13 - T09, T12, T16 and T18 now have local Chrome evidence for priority scheduling, guest seeding, late joins, partial distribution on host loss, ten startups and a two-browser 30-minute run. See PROGRESS.md and PLAYBACK_SOAK.csv. Cross-network fairness and automatic promotion of a verified replacement host remain unverified.

@@ -21,54 +21,24 @@ class NaiveHardSeekController {
     }
 }
 
-// Improved Adaptive Media Playout (AMP) Controller
-class AdaptivePlayoutController {
-    constructor() {
-        this.currentTime = 0;
-        this.playbackRate = 1.0;
-        this.hardSeeks = 0;
-        this.deadbandS = 0.030; // 30ms
-        this.hardSeekThresholdS = 1.000; // 1000ms
-        this.maxDeviation = 0.08; // ±8% (0.92x to 1.08x)
-    }
-
-    tick(dt, hostTime) {
-        this.currentTime += dt * this.playbackRate;
-        const skew = this.currentTime - hostTime;
-        const absSkew = Math.abs(skew);
-
-        if (absSkew > this.hardSeekThresholdS) {
-            // Large jump: Fallback to hard seek
-            this.currentTime = hostTime;
-            this.playbackRate = 1.0;
-            this.hardSeeks++;
-        } else if (absSkew <= this.deadbandS) {
-            // Deadband: Natural playback rate
-            this.playbackRate = 1.0;
-        } else {
-            // Smooth rate stretching
-            const adjustment = Math.min(
-                this.maxDeviation,
-                Math.max(0.015, (absSkew / this.hardSeekThresholdS) * this.maxDeviation)
-            );
-            if (skew < 0) {
-                // Lagging behind: accelerate
-                this.playbackRate = 1.0 + adjustment;
-            } else {
-                // Leading ahead: decelerate
-                this.playbackRate = 1.0 - adjustment;
-            }
-        }
-
-        return {
-            skew: this.currentTime - hostTime,
-            rate: this.playbackRate,
-            hardSeeks: this.hardSeeks
-        };
-    }
-}
-
 test('Adaptive Playout Controller vs Naive Hard-Seek Comparative Evaluation', async (t) => {
+    const {SyncController}=await import('../public/js/sync-controller.js');
+    class AdaptivePlayoutController {
+        currentTime=0;
+        playbackRate=1;
+        hardSeeks=0;
+        controller=new SyncController();
+        tick(dt,hostTime) {
+            this.currentTime+=dt*this.playbackRate;
+            const decision=this.controller.evaluate(this.currentTime-hostTime,0.35);
+            if (decision.zone==='large') {
+                this.currentTime=hostTime;
+                this.hardSeeks++;
+                this.playbackRate=1;
+            } else this.playbackRate=decision.playbackRate;
+            return {skew:this.currentTime-hostTime};
+        }
+    }
     await t.test('Small drift scenario with clock skew: AMP achieves 0 hard seeks while Naive triggers dozens', () => {
         const naive = new NaiveHardSeekController();
         const amp = new AdaptivePlayoutController();

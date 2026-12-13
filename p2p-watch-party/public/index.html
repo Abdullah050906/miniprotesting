@@ -136,6 +136,7 @@
         }
 
         #videoLoader {
+            pointer-events: none;
             position: absolute;
             inset: 0;
             background: rgba(10, 14, 23, 0.92);
@@ -529,13 +530,15 @@
                 </div>
             </div>
 
+            <div id="playerStatus" role="status" aria-live="polite">Waiting for media</div>
+            <button id="retryPlayback" type="button" class="hidden">Retry playback</button>
             <button id="enablePlayback" class="hidden" type="button">Enable synchronized playback</button>
             <!-- Host Video Broadcast Bar -->
             <div id="hostControls" class="controls-card hidden">
                 <div style="display: flex; align-items: center; gap: 12px;">
                     <label class="file-upload-label">
-                        📁 Select Video File (MP4 or WebM)
-                        <input type="file" id="videoFilePicker" accept="video/mp4,video/webm">
+                        📁 Select MP4 or BIN (up to 1 GiB)
+                        <input type="file" id="videoFilePicker" accept="video/mp4,.bin">
                     </label>
                     <button id="hostPlayback" type="button" disabled>▶ Play</button>
                     <span id="fileInfoText" style="font-size: 0.85rem; color: var(--text-secondary); font-family: monospace;">No file loaded yet</span>
@@ -631,9 +634,10 @@
             <!-- Architecture Info -->
             <div class="card" style="font-size: 0.78rem; color: var(--text-secondary); line-height: 1.4;">
                 <div class="card-title" style="font-size: 0.85rem;">🎓 Project Architecture</div>
-                <p>• <strong>Channel 1 (sync-stream):</strong> SCTP unordered, unreliable for sub-20ms playout heartbeats.</p>
-                <p>• <strong>Channel 2 (bulk-stream):</strong> SCTP ordered with 256KB backpressure queue for torrent chunks.</p>
-                <p>• <strong>Adaptive Rate Stretching:</strong> Micro-tunes <code>playbackRate</code> (0.92x–1.08x) for drift &le; 1000ms, eliminating audio pops and stuttering hard seeks.</p>
+                <p>• <strong>Channel 1 (sync-stream):</strong> Unordered position beacons every 150 ms.</p>
+                <p>• <strong>Channel 2 (bulk-stream):</strong> Ordered media chunks with backpressure.</p>
+                <p>&bull; <strong>Channel 3 (control-stream)</strong> Reliable play, pause, seek and timeline snapshots.</p>
+                <p>• <strong>Adaptive Rate Stretching:</strong> Micro-tunes <code>playbackRate</code> (0.92x–1.08x) for drift &le; 1000ms.</p>
                 <p>• <strong>Service Worker:</strong> Intercepts <code>/stream</code> to feed chunks progressively to HTML5 player.</p>
             </div>
         </div>

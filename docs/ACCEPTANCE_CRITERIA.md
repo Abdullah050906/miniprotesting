@@ -414,10 +414,10 @@ The acceptance environment must record browser version, operating system, media 
 **Then** no unrecoverable failure occurs in a 30-minute session
 **Test:** Device/Browser soak
 
-### NFR-01-AC2 Fifth participant
+### NFR-01-AC2 Ninth participant (expanded room limit)
 
-**Given** four participants already occupy a room
-**When** a fifth joins
+**Given** eight participants already occupy a room
+**When** a ninth joins
 **Then** it receives a documented capacity/upgrade response rather than an undefined mesh
 **Test:** Browser capacity test
 

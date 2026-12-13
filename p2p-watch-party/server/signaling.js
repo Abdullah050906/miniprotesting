@@ -77,6 +77,7 @@ function createSignalingHandler(manager) {
         send({ type: 'WELCOME', clientId: ws.clientId, protocolVersion: 1, serverTime: Date.now() });
         let start = Date.now(), count = 0;
         ws.on('message', (raw, binary) => {
+            const receivedAt = Date.now();
             if (ws.readyState !== 1) return;
             if (Date.now() - start >= 1000) { start = Date.now(); count = 0; }
             if (++count > 200) return ws.close(1008, 'Rate limit');
@@ -87,7 +88,7 @@ function createSignalingHandler(manager) {
             data = unpack(data);
             const invalid = validate(data);
             if (invalid) return send({ type: 'PROTOCOL_ERROR', code: invalid, messageId, retryable: false });
-            if (data.type === 'NTP_PING') return send(createClockPong(data.t1 ?? data.t0));
+            if (data.type === 'NTP_PING') return send(createClockPong(data.t1 ?? data.t0, receivedAt));
             if (['CREATE_ROOM', 'JOIN_ROOM'].includes(data.type)) {
                 const denied = manager.admit(ws, data);
                 if (denied) error(denied);

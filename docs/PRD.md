@@ -1,5 +1,13 @@
 # Product Requirements Document
 
+## 2026-12-13 playback amendment
+
+The current playback milestone limits supported media to the documented H.264 MP4 fixtures with front or trailing indexes and optional AAC audio in the README. This supersedes the wider container requirements below for this milestone. A trusted HTTPS origin or local loopback is required for the guest player.
+
+## 2026-12-13 capacity amendment
+
+The requested expansion supersedes the four-person admission cap below. The server admits up to eight participants including the host and rejects the ninth. The original 2?4 person performance targets remain the baseline. Larger rooms are experimental pending WAN, device and soak measurements.
+
 ## 1. Product Summary
 
 The P2P Watch Party is a room-based web application that lets one participant share a local video, lets up to four participants form a browser-to-browser media mesh, and keeps playback synchronized around a host-authoritative timeline.

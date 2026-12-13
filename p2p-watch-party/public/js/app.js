@@ -3,38 +3,31 @@
  * Features:
  * - WebSocket Room Signaling & Multi-Guest Room Partitioning
  * - NTP-style Clock Synchronization & Outlier-Filtered Offset Estimation
- * - Dual WebRTC DataChannels (sync-stream: unordered/unreliable for low-latency telemetry; bulk-stream: reliable with backpressure)
+ * - WebRTC channels for unreliable beacons, reliable control and reliable bulk transfer
  * - BitTorrent-Style Swarm Distribution with Guest-to-Guest Seeding & Rarest-First / Deadline-Aware Scheduling
  * - Predictive Rate-Stretching Controller (Adaptive Media Playout: ±8% smooth drift correction without audio pop)
  * - Live WebRTC ICE Diagnostics (Direct P2P vs TURN Relay detection)
  * - Research Benchmark Telemetry Logging & CSV Export
  */
 
-import { computeAdler32 } from './chunk-integrity.js';
+import { CHUNK_SIZE, PAGE, BulkQueue, frames, lengthAt, prepareFile, receiveFrame, validMetadata } from './binary-transfer.js';
+import {playerStream, checkMp4} from './player-stream.js';
 import { ChunkStore } from './chunk-store.js';
 import { createInviteDialog } from './room-invite.js';
 import { SignalingClient } from './signaling-client.js';
 import { createIceServersConfig, createPeerRecord, isPeerHealthy } from './peer-manager.js';
 import { ChunkScheduler } from './chunk-scheduler.js';
-import { projectHostTime, canApplyMediaState } from './media-player.js';
-import { SyncController } from './sync-controller.js';
+import { RoomClock, SyncController, projectedPosition } from './sync-controller.js';
 import { TelemetryStore } from './telemetry.js';
 import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
 
 (() => {
     // --- Global State & Configuration ---
     const CONFIG = {
-        CHUNK_SIZE: 64 * 1024, // 64 KB
         SYNC_BEACON_INTERVAL_MS: 150, // Host broadcast interval
         NTP_INTERVAL_MS: 10000, // NTP sync refresh interval
-        BACKPRESSURE_HIGH_WATERMARK: 1024 * 1024, // 1 MB
-        BACKPRESSURE_LOW_WATERMARK: 256 * 1024, // 256 KB
         MAX_INFLIGHT_PER_PEER: 12,
-        PREFETCH_LOOKAHEAD_CHUNKS: 96, // 6 MB sequential lookahead ahead of player cursor
         REQUEST_TIMEOUT_MS: 3000,
-        DEADBAND_THRESHOLD_S: 0.030, // 30 ms deadband
-        HARD_SEEK_THRESHOLD_S: 4.000, // 4000 ms threshold for hard seek (prefer smooth rate stretching below 4s)
-        MAX_RATE_DEVIATION: 0.15, // ±15% smooth rate stretching limit (0.85x to 1.15x)
         ICE_SERVERS: createIceServersConfig()
     };
 
@@ -49,10 +42,21 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
     catch { sessionStorage.removeItem('roomMembership'); }
     const params = new URLSearchParams(location.search);
     if (params.has('room') && params.get('room').trim().toLowerCase() !== membership?.roomId) membership = null;
-    function authority(id) {
+    let hostEpoch = 0;
+    let hostDeparted = false;
+    function authority(id, epoch = hostEpoch) {
+        if (epoch < hostEpoch) return;
+        const changed = hostId !== id || hostEpoch !== epoch;
         hostId = id;
+        if (id) hostDeparted = false;
+        hostEpoch = epoch;
         isHost = Boolean(myId && myId === id);
         elements.hostControls.classList.toggle('hidden', !isHost);
+        if (changed) {
+            resetTimeline();
+            if (!isHost && fileMetadata && !video.paused) video.pause();
+            if (!id && fileMetadata) showPlayer('Playback paused. Waiting for an authorized host.');
+        }
     }
     function forgetMembership() {
         membership = null;
@@ -60,10 +64,9 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
     }
     let localDisplayName = '';
 
-    // NTP Clock State
-    let ntpOffset = 0; // serverTime - localTime
-    let ntpRtt = 0;
-    let ntpSamples = [];
+    const clock = new RoomClock();
+    const localEpoch = () => performance.timeOrigin + performance.now();
+    const getSynchronizedGlobalTime = () => localEpoch() + clock.offset;
 
     // Media & Chunk State
     let hostFile = null; // Host File handle for zero-copy on-demand chunk slicing
@@ -73,23 +76,13 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
     let urgentChunkRequests = new Set(); // Chunks prioritized by video player range requests
 
     // Peer Swarm Map: peerId -> PeerRecord
-    // PeerRecord: {
-    //   peerId, pc, syncChannel, bulkChannel,
-    //   role, displayName, connectionType: 'unknown'|'direct'|'relayed',
-    //   hasChunks: Set<number>, inflight: Map<number, timestamp>,
-    //   bytesSent: 0, bytesReceived: 0, chunksSeeded: 0,
-    //   sendQueue: [], isBackpressured: false
-    // }
     const swarmPeers = new Map();
 
     // Research Evaluation & Telemetry Log
     const telemetryStore = new TelemetryStore(5000);
     const chunkScheduler = new ChunkScheduler();
-    const syncController = new SyncController({
-        deadbandThresholdS: CONFIG.DEADBAND_THRESHOLD_S,
-        hardSeekThresholdS: CONFIG.HARD_SEEK_THRESHOLD_S,
-        maxRateDeviation: CONFIG.MAX_RATE_DEVIATION
-    });
+    const syncController = new SyncController();
+    let sequence = 0, revision = 0, lastRequest = -Infinity;
     let hardSeekCount = 0;
     let lastSkewMs = 0;
     let currentPlayoutRate = 1.0;
@@ -127,55 +120,69 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         chatMessages: document.getElementById('chatMessages')
     };
 
-    // --- Service Worker Communication ---
-    if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.register('/sw.js', { scope: '/' })
-            .then(reg => {
-                console.log('[SW] Service Worker registered with scope:', reg.scope);
-            })
-            .catch(err => console.error('[SW] Service Worker registration failed:', err));
-
-        navigator.serviceWorker.addEventListener('message', (event) => {
-            const data = event.data;
-            if (data?.type === 'READ_PIECE' && event.ports[0]) {
-                const chunk = chunkStore.get(data.index);
-                event.ports[0].postMessage(chunk || null);
-                event.ports[0].close();
-
-                // Always keep a sequential lookahead window urgent ahead of the player's read cursor
-                if (totalChunksExpected > 0) {
-                    const lookaheadEnd = Math.min(totalChunksExpected - 1, data.index + CONFIG.PREFETCH_LOOKAHEAD_CHUNKS);
-                    let addedUrgent = false;
-                    for (let i = data.index; i <= lookaheadEnd; i++) {
-                        if (!chunkStore.has(i) && !urgentChunkRequests.has(i)) {
-                            urgentChunkRequests.add(i);
-                            addedUrgent = true;
-                        }
-                    }
-                    if (!chunk || addedUrgent) {
-                        scheduleSwarmTick();
-                    }
-                }
-                return;
-            }
-            if (data && data.type === 'PRIORITIZE_RANGE') {
-                for (let i = data.startChunk; i <= data.endChunk; i++) {
-                    if (!chunkStore.has(i)) {
-                        urgentChunkRequests.add(i);
-                    }
-                }
-                scheduleSwarmTick();
-            }
-        });
+    const stream = playerStream(chunkStore, scheduleSwarmTick);
+    const video = elements.videoElement;
+    const status = document.getElementById('playerStatus');
+    const retryPlayback = document.getElementById('retryPlayback');
+    const enablePlayback = document.getElementById('enablePlayback');
+    let playerFailure = false;
+    let startupTimer;
+    let stalledAt = 0, stalledPieces = 0, reloads = 0;
+    function markStall() {
+        if (isHost || fileMetadata?.type !== 'video/mp4' || !video.hasAttribute('src') ||
+            stalledAt || video.ended) return;
+        stalledAt = performance.now();
+        stalledPieces = chunkStore.size;
     }
 
-    async function sendToSW(message) {
-        const registration = await navigator.serviceWorker.ready;
-        if (navigator.serviceWorker.controller) {
-            navigator.serviceWorker.controller.postMessage(message);
-        } else if (registration && registration.active) {
-            registration.active.postMessage(message);
+    // Some browsers leave the element seeking after the worker errors a partial
+    // response. Reopen only if verified data has arrived since the stall.
+    setInterval(() => {
+        if (hostDeparted || !stalledAt || isHost || fileMetadata?.type !== 'video/mp4' ||
+            !enablePlayback.classList.contains('hidden') || performance.now()-stalledAt < 17000) return;
+        if (!video.error && !video.seeking && video.readyState >= 3) {
+            stalledAt = 0;
+            return;
         }
+        if (reloads >= 2 || (chunkStore.size <= stalledPieces && chunkStore.size < totalChunksExpected)) {
+            showPlayer('Waiting for a playable range. Check the source or retry.',false,true);
+            return;
+        }
+        reloads++;
+        stalledAt = 0;
+        retryStream();
+    },1000);
+
+    function retryStream() {
+        if (!fileMetadata || isHost) return;
+        stalledAt = 0;
+        resetTimeline();
+        handleFileMetadata(fileMetadata);
+    }
+    function showPlayer(text, loading = false, recoverable = false) {
+        if (hostDeparted) {
+            text = fileMetadata ? 'Host left. Shared playback paused.' : 'Host left. Media metadata unavailable.';
+            loading = recoverable = false;
+        }
+        status.textContent = elements.loaderText.textContent = text;
+        elements.videoLoader.style.display = loading ? 'flex' : 'none';
+        retryPlayback.classList.toggle('hidden', !recoverable);
+        playerFailure = recoverable;
+    }
+    if (!window.isSecureContext || !navigator.serviceWorker)
+        showPlayer('Progressive playback requires HTTPS or localhost. Open the secure invite.');
+    function detachPlayer() {
+        stream.clear();
+        stalledAt = reloads = 0;
+        clearTimeout(startupTimer);
+        enablePlayback.classList.add('hidden');
+        if (video.hasAttribute('src')) {
+            const previous = video.src;
+            video.removeAttribute('src');
+            video.load();
+            if (previous.startsWith('blob:')) URL.revokeObjectURL(previous);
+        }
+        showPlayer('Loading verified media...', true);
     }
 
     const inviteDialog = createInviteDialog(document.getElementById('shareDialog'));
@@ -186,7 +193,9 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
     const socket = new SignalingClient(`${wsProtocol}${window.location.host}`, {
         onOpen: () => {
             console.log('[Signaling] Connected to room signaling server.');
+            clock.reset();
             runNtpSync();
+            for (const delay of [200,500,1000,2000]) setTimeout(runNtpSync,delay);
             if (!ntpIntervalId) {
                 ntpIntervalId = setInterval(runNtpSync, CONFIG.NTP_INTERVAL_MS);
             }
@@ -233,7 +242,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
                     localDisplayName = localDisplayName || membership?.displayName || 'Guest';
                     membership = { roomId: myRoomId, displayName: localDisplayName, resumeToken: msg.resumeToken };
                     sessionStorage.setItem('roomMembership', JSON.stringify(membership));
-                    authority(msg.hostId);
+                    authority(msg.hostId, msg.hostEpoch);
                     elements.roomDisplay.textContent = 'Room: ' + myRoomId + (isHost ? ' (Host)' : ' (Guest)');
                     elements.roomSetupModal.classList.add('hidden');
                     elements.copyRoomBtn.disabled = false;
@@ -255,13 +264,20 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
                     }
                     break;
                 case 'ROOM_PEERS':
-                    authority(msg.hostId);
+                    authority(msg.hostId, msg.hostEpoch);
                     if (!hostId) elements.roomDisplay.textContent = 'Room: ' + myRoomId + ' (No active host)';
+                    hostDeparted = !hostId;
                     handleRoomPeers(msg.peers, msg.hostId);
+                    if (hostDeparted) {
+                        clearTimeout(startupTimer);
+                        stalledAt = 0;
+                        showPlayer('Host left. Shared playback paused.');
+                        updateDownloadProgressUI();
+                    }
                     break;
 
                 case 'SIGNAL':
-                    handleSignal(msg.from, msg.payload);
+                    enqueueSignal(msg.from, msg.payload);
                     break;
 
                 case 'PEER_LEFT':
@@ -269,7 +285,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
                     break;
 
                 case 'HOST_CHANGED':
-                    authority(msg.newHostId);
+                    authority(msg.newHostId, msg.hostEpoch);
                     if (isHost) {
                         isHost = true;
                         if (elements.hostControls) elements.hostControls.classList.remove('hidden');
@@ -286,38 +302,16 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
     });
     socket.connect();
 
-    // --- High-Precision NTP Clock Alignment ---
     function runNtpSync() {
-        if (socket.readyState === WebSocket.OPEN) {
-            const t1 = performance.now();
-            socket.send(JSON.stringify({ type: 'NTP_PING', t1 }));
-        }
+        if (socket.readyState === WebSocket.OPEN) socket.send(clock.ping(localEpoch()));
     }
 
     function handleNtpPong(msg) {
-        const t3 = performance.now();
-        const t1 = msg.t1;
-        const t2 = msg.t2; // Server epoch timestamp
-        const rtt = t3 - t1;
-        // Offset: estimated difference between server Date.now() and client local clock
-        const clientMidpointTime = Date.now();
-        const offset = t2 - (clientMidpointTime - (rtt / 2));
-
-        ntpSamples.push({ rtt, offset });
-        if (ntpSamples.length > 8) ntpSamples.shift();
-
-        // Outlier rejection: sort by RTT and take median offset
-        const sorted = [...ntpSamples].sort((a, b) => a.rtt - b.rtt);
-        const median = sorted[Math.floor(sorted.length / 2)];
-        ntpOffset = median.offset;
-        ntpRtt = Math.round(median.rtt);
-
-        if (elements.clockOffsetDisplay) elements.clockOffsetDisplay.innerText = `${ntpOffset >= 0 ? '+' : ''}${Math.round(ntpOffset)} ms`;
-        if (elements.rttDisplay) elements.rttDisplay.innerText = `${ntpRtt} ms`;
-    }
-
-    function getSynchronizedGlobalTime() {
-        return Date.now() + ntpOffset;
+        // Legacy servers stamp the reply once. Treat processing as zero until restart.
+        if (msg.t3 === undefined) msg = {...msg,t3:msg.t2};
+        if (!clock.pong(msg,localEpoch())) return;
+        elements.clockOffsetDisplay.textContent = Math.round(clock.offset) + ' ms';
+        elements.rttDisplay.textContent = Math.round(clock.rtt) + ' ms';
     }
 
     // --- WebRTC Peer Connection Management ---
@@ -329,6 +323,8 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
             let peerRecord = swarmPeers.get(peer.id);
             if (!peerRecord || peerRecord.pc.signalingState === 'closed' || peerRecord.pc.connectionState === 'failed') {
                 if (peerRecord) {
+                    clearTimeout(peerRecord.negotiationTimer);
+                    peerRecord.disposeBulk?.();
                     try { peerRecord.pc.close(); } catch (e) {}
                 }
                 // To avoid glare, tie-breaker: the peer with smaller ID initiates
@@ -357,10 +353,15 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         peerRecord.pc = pc;
 
         swarmPeers.set(peerId, peerRecord);
+        peerRecord.negotiationTimer = setTimeout(() => {
+            if (swarmPeers.get(peerId) !== peerRecord || peerRecord.ready) return;
+            peerRecord.bulkChannel?.close();
+            schedulePeerReconnect(peerId);
+        }, 12000);
 
         // Trickle ICE Candidates
         pc.onicecandidate = (event) => {
-            if (event.candidate && socket.readyState === WebSocket.OPEN) {
+            if (swarmPeers.get(peerId) === peerRecord && event.candidate && socket.readyState === WebSocket.OPEN) {
                 socket.send(JSON.stringify({
                     type: 'SIGNAL', version: 1, roomId: myRoomId, target: peerId,
                     payload: { ice: event.candidate }
@@ -392,7 +393,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
                     clearTimeout(peerRecord.disconnectTimer);
                     peerRecord.disconnectTimer = null;
                 }
-                if (peerRecord.reconnectTimer) {
+                if (peerRecord.ready && peerRecord.reconnectTimer) {
                     clearTimeout(peerRecord.reconnectTimer);
                     peerRecord.reconnectTimer = null;
                 }
@@ -416,6 +417,9 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
                 maxRetransmits: 0 // UDP-style
             });
             setupSyncChannel(peerRecord, syncChannel);
+            setupControl(peerRecord, pc.createDataChannel('control-stream', {
+                ordered:true, protocol:'playback-v1'
+            }));
 
             // Channel 2: Reliable ordered channel for file chunks & torrent metadata
             const bulkChannel = pc.createDataChannel('bulk-stream', {
@@ -437,12 +441,15 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         } else {
             pc.ondatachannel = (event) => {
                 const channel = event.channel;
+                if (swarmPeers.get(peerId) !== peerRecord) return channel.close();
                 if (channel.label === 'sync-stream') {
                     setupSyncChannel(peerRecord, channel);
+                } else if (channel.label === 'control-stream') {
+                    setupControl(peerRecord,channel);
                 } else if (channel.label === 'bulk-stream') {
                     channel.binaryType = 'arraybuffer';
                     setupBulkChannel(peerRecord, channel);
-                }
+                } else channel.close();
             };
         }
 
@@ -455,8 +462,8 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         peerRecord.reconnectTimer = setTimeout(() => {
             peerRecord.reconnectTimer = null;
             const current = swarmPeers.get(peerId);
-            if (!current) return;
-            const isHealthy = isPeerHealthy(current);
+            if (current !== peerRecord) return;
+            const isHealthy = current.ready && isPeerHealthy(current) && current.control?.readyState === 'open';
             if (isHealthy) return;
             rebuildPeerConnection(peerId);
         }, 2000);
@@ -465,11 +472,18 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
     function rebuildPeerConnection(peerId) {
         const oldRecord = swarmPeers.get(peerId);
         if (!oldRecord) return;
-        const { role, displayName, bytesSent, bytesReceived, chunksSeeded, hasChunks } = oldRecord;
+        if ((oldRecord.rebuilds || 0) >= 3) {
+            oldRecord.connectionType = 'Transfer unavailable. Rejoin to retry.';
+            updatePeerDiagnosticsTable();
+            return;
+        }
+        const { role, displayName, bytesSent, bytesReceived, chunksSeeded } = oldRecord;
 
         for (const [chunkIndex] of oldRecord.inflight) {
-            if (!chunkStore.has(chunkIndex)) urgentChunkRequests.add(chunkIndex);
+            if (fileMetadata?.type !== 'video/mp4' && !chunkStore.has(chunkIndex)) urgentChunkRequests.add(chunkIndex);
         }
+        clearTimeout(oldRecord.negotiationTimer);
+        oldRecord.disposeBulk?.();
         if (oldRecord.disconnectTimer) clearTimeout(oldRecord.disconnectTimer);
         if (oldRecord.reconnectTimer) clearTimeout(oldRecord.reconnectTimer);
         try {
@@ -480,16 +494,28 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
 
         const isInitiator = myId < peerId;
         const freshRecord = createPeerConnection(peerId, role, displayName, isInitiator);
+        freshRecord.rebuilds = (oldRecord.rebuilds || 0) + 1;
         freshRecord.bytesSent = bytesSent;
         freshRecord.bytesReceived = bytesReceived;
         freshRecord.chunksSeeded = chunksSeeded;
-        freshRecord.hasChunks = hasChunks;
+
         freshRecord.connectionType = 'Reconnecting';
         updatePeerDiagnosticsTable();
 
         if (!isInitiator && socket && socket.readyState === WebSocket.OPEN) {
             socket.send(JSON.stringify({ type: 'SIGNAL', version: 1, roomId: myRoomId, target: peerId, payload: { reconnect: true } }));
         }
+    }
+
+    function enqueueSignal(id, payload) {
+        const peer = swarmPeers.get(id);
+        if (!peer) return;
+        peer.signals = (peer.signals || Promise.resolve())
+            .then(() => swarmPeers.get(id) === peer && handleSignal(id, payload))
+            .catch(error => {
+                console.warn('[Negotiation]', error);
+                if (swarmPeers.get(id) === peer) schedulePeerReconnect(id);
+            });
     }
 
     async function handleSignal(fromPeerId, payload) {
@@ -526,7 +552,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
             }
         } else if (payload.ice) {
             if (!pc.remoteDescription) {
-                peerRecord.pendingCandidates.push(payload.ice);
+                if (peerRecord.pendingCandidates.length < 128) peerRecord.pendingCandidates.push(payload.ice);
                 return;
             }
             try {
@@ -552,11 +578,15 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
 
         // Reassign any pending inflight chunks requested from this departed peer
         for (const [chunkIndex] of peerRecord.inflight) {
-            if (!chunkStore.has(chunkIndex)) {
+            if (fileMetadata?.type !== 'video/mp4' && !chunkStore.has(chunkIndex)) {
                 urgentChunkRequests.add(chunkIndex);
             }
         }
 
+        peerRecord.disposeBulk?.();
+        clearTimeout(peerRecord.negotiationTimer);
+        clearTimeout(peerRecord.reconnectTimer);
+        clearTimeout(peerRecord.disconnectTimer);
         try {
             if (peerRecord.syncChannel) peerRecord.syncChannel.close();
             if (peerRecord.bulkChannel) peerRecord.bulkChannel.close();
@@ -608,400 +638,490 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         updatePeerDiagnosticsTable();
     }
 
-    // --- Channel 1: High-Frequency Playout Sync Channel ---
-    function setupSyncChannel(peerRecord, channel) {
-        peerRecord.syncChannel = channel;
+    function setupSyncChannel(peer, channel) {
+        peer.syncChannel = channel;
+        channel.onopen = updatePeerDiagnosticsTable;
+        channel.onmessage = event => receiveTimeline(peer,event.data,false);
+    }
 
-        channel.onopen = () => {
-            console.log(`[SyncChannel] Opened with ${peerRecord.peerId}`);
-            updatePeerDiagnosticsTable();
+    function setupControl(peer, channel) {
+        if (channel.protocol !== 'playback-v1' || !channel.ordered ||
+            channel.maxRetransmits !== null || channel.maxPacketLifeTime !== null) return channel.close();
+        peer.control = channel;
+        const open = () => {
+            if (isHost) sendTimeline('snapshot', peer);
+            else if (hostId === peer.peerId) requestSnapshot();
         };
-
-        channel.onmessage = (event) => {
-            try {
-                const msg = JSON.parse(event.data);
-                if (msg.type === 'SYNC_BEACON' && peerRecord.peerId === hostId) {
-                    handleSyncBeacon(msg);
-                } else if (msg.type === 'PLAY_CONTROL' && peerRecord.peerId === hostId) {
-                    handlePlayControl(msg);
-                } else if (msg.type === 'PEER_TELEMETRY') {
-                    peerRecord.lastSkew = msg.skew;
-                }
-            } catch (e) {}
+        channel.onopen = open;
+        channel.onmessage = event => receiveTimeline(peer,event.data,true);
+        channel.onclose = () => {
+            if (swarmPeers.get(peer.peerId) !== peer || peer.control !== channel) return;
+            if (peer.peerId === hostId) {
+                resetTimeline();
+                if (fileMetadata) video.pause();
+            }
+            if (isHost || peer.peerId === hostId) {
+                schedulePeerReconnect(peer.peerId);
+            }
         };
+        if (channel.readyState === 'open') open();
     }
 
     // --- Channel 2: Bulk Torrent & Chunk Channel with Backpressure ---
-    function setupBulkChannel(peerRecord, channel) {
-        peerRecord.bulkChannel = channel;
-        channel.bufferedAmountLowThreshold = CONFIG.BACKPRESSURE_LOW_WATERMARK;
+    let hashes = [];
+    let selection;
+    let requestNumber = 0;
+    const pendingPieces = new Set();
+    let announceTimer;
 
-        channel.onopen = () => {
-            console.log(`[BulkChannel] Opened with ${peerRecord.peerId}`);
-            // Send our available chunk bitmap to new peer
-            sendHaveChunksToPeer(peerRecord);
-            if (fileMetadata) {
-                sendBulkMessage(peerRecord, { type: 'METADATA', metadata: fileMetadata });
+    function resetTransfer(meta, manifest, file = null) {
+        detachPlayer();
+        if (meta.type === 'application/octet-stream') showPlayer('Binary transfer only');
+        fileMetadata = meta;
+        hardSeekCount = 0;
+        resetTimeline();
+        hostFile = file;
+        hashes = manifest;
+        totalChunksExpected = meta.totalChunks;
+        chunkStore.clear();
+        urgentChunkRequests.clear();
+        retries.clear();
+        pendingPieces.clear();
+        if (!file) {
+            chunkScheduler.buildUrgentRange(0, Math.min(11, meta.totalChunks - 1), chunkStore, urgentChunkRequests);
+            if (meta.movie) {
+                const {offset, size} = meta.movie;
+                chunkScheduler.buildUrgentRange(Math.floor(offset / CHUNK_SIZE),
+                    Math.floor((offset + size - 1) / CHUNK_SIZE), chunkStore, urgentChunkRequests);
             }
-            triggerSwarmScheduler();
-            updatePeerDiagnosticsTable();
+        }
+        for (const p of swarmPeers.values()) {
+            p.inflight.clear();
+            p.hasChunks.clear();
+            p.serving.clear();
+            p.outgoing.clear();
+            p.slowUntil = p.responseMs = 0;
+            p.seen.clear();
+            p.windowSize = 3;
+        }
+    }
+
+    function setupBulkChannel(peer, channel) {
+        if (peer.bulkChannel || !channel.ordered || channel.maxRetransmits !== null ||
+            channel.maxPacketLifeTime !== null) return channel.close();
+        peer.bulkChannel = channel;
+        channel.binaryType = 'arraybuffer';
+        const current = () => swarmPeers.get(peer.peerId) === peer && !peer.disposed;
+        function fail(error) {
+            console.warn('[Bulk]', error);
+            channel.close();
+            close();
+        }
+
+        peer.disposeBulk = () => {
+            peer.disposed = true;
+            clearTimeout(peer.negotiationTimer);
+            channel.removeEventListener('bufferedamountlow', pumpUploads);
+            peer.queue?.close();
+            peer.inflight.clear();
+            peer.serving.clear();
+            peer.outgoing.clear();
+            peer.seen.clear();
+            peer.ready = false;
         };
-
-        channel.onbufferedamountlow = () => {
-            peerRecord.isBackpressured = false;
-            drainSendQueue(peerRecord);
-        };
-
-        channel.onmessage = async (event) => {
-            if (typeof event.data === 'string') {
-                const msg = JSON.parse(event.data);
-                if (msg.type === 'METADATA') {
-                    handleFileMetadata(msg.metadata);
-                } else if (msg.type === 'HAVE_CHUNKS') {
-                    peerRecord.hasChunks = new Set(msg.chunks);
-                    updatePeerDiagnosticsTable();
-                    scheduleCanvasRender();
-                    scheduleSwarmTick();
-                } else if (msg.type === 'HAVE_PIECE') {
-                    peerRecord.hasChunks.add(msg.index);
-                    updatePeerDiagnosticsTable();
-                    scheduleCanvasRender();
-                    scheduleSwarmTick();
-                } else if (msg.type === 'REQUEST_CHUNK') {
-                    serveChunkRequest(peerRecord, msg.index);
-                } else if (msg.type === 'CHUNK_HEADER') {
-                    peerRecord.expectedChunkIndex = msg.index;
-                    peerRecord.expectedChecksum = msg.checksum;
-                }
-            } else {
-                // Binary ArrayBuffer (Chunk payload)
-                const chunkIndex = peerRecord.expectedChunkIndex;
-                const checksum = peerRecord.expectedChecksum;
-                peerRecord.expectedChunkIndex = undefined;
-                peerRecord.expectedChecksum = undefined;
-
-                if (chunkIndex !== undefined) {
-                    peerRecord.inflight.delete(chunkIndex);
-                    peerRecord.bytesReceived += event.data.byteLength;
-
-                    // Verify chunk integrity
-                    const receivedChecksum = computeAdler32(event.data);
-                    if (checksum !== undefined && checksum !== receivedChecksum) {
-                        console.warn(`[Integrity Warning] Chunk #${chunkIndex} checksum mismatch! Re-requesting.`);
-                        urgentChunkRequests.add(chunkIndex);
-                        triggerSwarmScheduler();
-                        return;
-                    }
-
-                    // Store verified chunk
-                    if (!chunkStore.has(chunkIndex)) {
-                        chunkStore.add(chunkIndex, event.data);
-                        retries.delete(chunkIndex);
-                        for (const source of swarmPeers.values()) source.inflight.delete(chunkIndex);
-                        urgentChunkRequests.delete(chunkIndex);
-
-                        // GUEST SEEDING: Announce piece to ALL connected peers immediately
-                        broadcastPieceToSwarm(chunkIndex);
-
-                        updateDownloadProgressUI();
-                        scheduleCanvasRender();
-                        scheduleSwarmTick();
-                    }
-                }
-            }
-        };
-
-        channel.onclose = () => {
-            if (swarmPeers.get(peerRecord.peerId) !== peerRecord) return;
-            // Do not delete the peer from swarmPeers here; keep them visible while reconnecting.
-            // Actual room departures are handled by PEER_LEFT / ROOM_PEERS.
-            for (const [chunkIndex] of peerRecord.inflight) {
-                if (!chunkStore.has(chunkIndex)) {
-                    urgentChunkRequests.add(chunkIndex);
-                }
-            }
-            peerRecord.inflight.clear();
-            peerRecord.sendQueue.length = 0;
-            peerRecord.queuedPieces.clear();
-            peerRecord.isBackpressured = false;
-            peerRecord.connectionType = 'Reconnecting';
+        function close() {
+            if (!current()) return;
+            if (fileMetadata?.type !== 'video/mp4')
+                for (const index of peer.inflight.keys()) urgentChunkRequests.add(index);
+            peer.disposeBulk();
+            peer.hasChunks.clear();
+            peer.connectionType = 'Reconnecting';
             updatePeerDiagnosticsTable();
             scheduleSwarmTick();
-            schedulePeerReconnect(peerRecord.peerId);
+            schedulePeerReconnect(peer.peerId);
+        }
+        channel.onclose = close;
+        channel.onerror = fail;
+        function open() {
+            if (!current() || peer.queue) return;
+            peer.queue = new BulkQueue(channel, Math.min(16384, peer.pc.sctp?.maxMessageSize || Infinity), fail);
+            channel.addEventListener('bufferedamountlow', pumpUploads);
+            if (peer.queue.limit < 16384 || !peer.queue.send({type:'BULK_HELLO', version:1,
+                chunkSize:CHUNK_SIZE, roomId:myRoomId, limit:peer.queue.limit})) fail('Unsupported bulk transport');
+        }
+        channel.onopen = open;
+        if (channel.readyState === 'open') open();
+        channel.onmessage = async ({data}) => {
+            if (!current()) return;
+            try {
+                if (typeof data !== 'string') {
+                    if (!peer.ready) return;
+                    const media = fileMetadata;
+                    const result = await receiveFrame(media, hashes, peer.inflight, data);
+                    if (!result || !current() || media !== fileMetadata) return;
+                    const {index, buffer} = result;
+                    if (!buffer) {
+                        retry(peer, index);
+                        scheduleSwarmTick();
+                        return;
+                    }
+                    if (chunkStore.has(index)) return;
+                    const request = peer.inflight.get(index);
+                    if (!request) return;
+                    const elapsed = performance.now()-request.sent;
+                    peer.responseMs = peer.responseMs ? 0.8*peer.responseMs+0.2*elapsed : elapsed;
+                    chunkStore.add(index, buffer);
+                    stream.available(index);
+                    if (index === 0 && fileMetadata.type === 'video/mp4')
+                        handleFileMetadata(fileMetadata);
+                    peer.bytesReceived += buffer.byteLength;
+                    peer.windowSize = Math.min(CONFIG.MAX_INFLIGHT_PER_PEER, peer.windowSize + 1 / peer.windowSize);
+                    retries.delete(index);
+                    for (const source of swarmPeers.values()) source.inflight.delete(index);
+                    urgentChunkRequests.delete(index);
+                    broadcastPieceToSwarm(index);
+                    updateDownloadProgressUI();
+                    scheduleCanvasRender();
+                    scheduleSwarmTick();
+                    return;
+                }
+                if (data.length > 16384) return;
+                const msg = JSON.parse(data);
+                if (!msg || typeof msg !== 'object') return;
+                if (!peer.ready) {
+                    if (msg.type !== 'BULK_HELLO' || msg.version !== 1 || msg.roomId !== myRoomId ||
+                        msg.chunkSize !== CHUNK_SIZE || !Number.isSafeInteger(msg.limit) || msg.limit < 16384)
+                        return fail('Incompatible bulk protocol');
+                    peer.queue.limit = Math.min(peer.queue.limit, msg.limit);
+                    clearTimeout(peer.negotiationTimer);
+                    peer.ready = true;
+                    peer.rebuilds = 0;
+                    announce(peer);
+                    updatePeerDiagnosticsTable();
+                    scheduleSwarmTick();
+                    return;
+                }
+                if (msg.type === 'METADATA') {
+                    if (peer.peerId !== hostId || !validMetadata(msg.metadata) ||
+                        fileMetadata?.mediaId === msg.metadata.mediaId) return;
+                    resetTransfer(msg.metadata, []);
+                    // Recover inventory sent before the new guest knew this media ID.
+                    for (const other of swarmPeers.values()) {
+                        if (other.ready && other !== peer)
+                            other.queue.send({type:'GET_HAVE', mediaId:fileMetadata.mediaId});
+                    }
+                    updateDownloadProgressUI();
+                    if (fileMetadata.type !== 'application/octet-stream')
+                        handleFileMetadata(fileMetadata);
+                    return;
+                }
+                if (!fileMetadata || msg.mediaId !== fileMetadata.mediaId) return;
+                if (msg.type === 'GET_HAVE' && !isHost) {
+                    if (peer.inventoryMedia !== fileMetadata.mediaId) {
+                        peer.inventoryMedia = fileMetadata.mediaId;
+                        announce(peer);
+                    }
+                    return;
+                }
+                if (msg.type === 'HASHES') {
+                    const {start, values} = msg;
+                    if (peer.peerId !== hostId || !lengthAt(fileMetadata, start) || start % PAGE ||
+                        !Array.isArray(values) || values.length !== Math.min(PAGE, totalChunksExpected - start) ||
+                        !values.every(h => typeof h === 'string' && /^[0-9a-f]{64}$/.test(h))) return;
+                    if (hashes[start] && values.some((h,i) => hashes[start+i] !== h)) return;
+                    values.forEach((h,i) => {
+                        hashes[start+i] = h;
+                        peer.hasChunks.add(start+i);
+                    });
+                } else if (msg.type === 'HAVE_CHUNKS') {
+                    if (!Array.isArray(msg.chunks) || msg.chunks.length > 512 ||
+                        !msg.chunks.every(i => lengthAt(fileMetadata, i))) return;
+                    for (const i of msg.chunks) peer.hasChunks.add(i);
+                } else if (lengthAt(fileMetadata, msg.index)) {
+                    if (msg.type === 'REQUEST_CHUNK') return queueResponse(peer, msg);
+                    if (msg.type !== 'HAVE_PIECE') return;
+                    peer.hasChunks.add(msg.index);
+                } else return;
+                scheduleCanvasRender();
+                scheduleSwarmTick();
+            } catch (error) {
+                console.warn('[Bulk receive]', error);
+            }
         };
     }
 
-    // Queue-based send with backpressure management
-    function sendBulkMessage(peerRecord, messageObj) {
-        if (!peerRecord.bulkChannel || peerRecord.bulkChannel.readyState !== 'open') return;
-
-        const data = typeof messageObj === 'string' ? messageObj : JSON.stringify(messageObj);
-        peerRecord.sendQueue.push({ type: 'text', data });
-        drainSendQueue(peerRecord);
-    }
-
-    function sendBulkBuffer(peerRecord, chunkIndex, arrayBuffer) {
-        if (!peerRecord.bulkChannel || peerRecord.bulkChannel.readyState !== 'open') return;
-
-        if (peerRecord.queuedPieces.has(chunkIndex)) return;
-        peerRecord.queuedPieces.add(chunkIndex);
-        const checksum = computeAdler32(arrayBuffer);
-        const header = JSON.stringify({ type: 'CHUNK_HEADER', index: chunkIndex, checksum });
-        peerRecord.sendQueue.push({ type: 'text', data: header });
-        peerRecord.sendQueue.push({ type: 'buffer', data: arrayBuffer, chunkIndex });
-        drainSendQueue(peerRecord);
-    }
-
-    function drainSendQueue(peerRecord) {
-        const channel = peerRecord.bulkChannel;
-        if (!channel || channel.readyState !== 'open') return;
-
-        while (peerRecord.sendQueue.length > 0) {
-            if (channel.bufferedAmount >= CONFIG.BACKPRESSURE_HIGH_WATERMARK) {
-                peerRecord.isBackpressured = true;
-                break; // Pause sending; will resume on bufferedamountlow event
+    function announce(peer) {
+        if (!peer.ready || !fileMetadata) return;
+        const {mediaId} = fileMetadata;
+        function send(message) {
+            if (!peer.queue.send(message)) throw Error('Bulk announcement queue full');
+        }
+        try {
+            if (isHost && hostFile) {
+                send({type:'METADATA', metadata:fileMetadata});
+                for (let start = 0; start < hashes.length; start += PAGE)
+                    send({type:'HASHES', mediaId, start, values:hashes.slice(start, start + PAGE)});
+            } else {
+                const owned = chunkStore.indices();
+                for (let i = 0; i < owned.length; i += 512)
+                    send({type:'HAVE_CHUNKS', mediaId, chunks:owned.slice(i, i + 512)});
             }
+        } catch (error) {
+            console.warn(error);
+            peer.bulkChannel.close();
+        }
+    }
 
-            const item = peerRecord.sendQueue[0];
-            try {
-                channel.send(item.data);
-                peerRecord.sendQueue.shift();
-                if (item.type === 'buffer') {
-                    peerRecord.queuedPieces.delete(item.chunkIndex);
-                    peerRecord.bytesSent += item.data.byteLength;
-                    peerRecord.chunksSeeded++;
-                    updatePeerDiagnosticsTable();
+    // One bounded queue per receiver. Give each ready receiver one read per
+    // round; a congested channel cannot monopolize disk reads or block others.
+    let reading = 0, lastReceiver = null;
+    function pumpUploads() {
+        const peers = [...swarmPeers.values()];
+        while (reading < 4) {
+            const start = peers.findIndex(p=>p.peerId===lastReceiver)+1;
+            let peer;
+            for (let i=0;i<peers.length;i++) {
+                const next = peers[(start+i)%peers.length];
+                if (next.ready && next.outgoing.size && next.serving.size < 3 &&
+                    next.bulkChannel.bufferedAmount < 512*1024 && next.queue.bytes < 256*1024) {
+                    peer = next;
+                    break;
                 }
-            } catch (err) {
-                if (err.name === 'OperationError') {
-                    if (!peerRecord.sendRetry) peerRecord.sendRetry = setTimeout(() => {
-                        peerRecord.sendRetry = null;
-                        drainSendQueue(peerRecord);
-                    }, 100);
-                } else console.error('[Send Error]', err);
-                break;
             }
+            if (!peer) return;
+            lastReceiver = peer.peerId;
+            const requests = [...peer.outgoing.values()];
+            const msg = requests.find(m=>m.priority) || requests[0];
+            peer.outgoing.delete(msg.index);
+            reading++;
+            serveChunkRequest(peer,msg).catch(error=>console.warn('Chunk read failed',error))
+                .finally(()=>{ reading--; pumpUploads(); });
         }
     }
 
-    async function serveChunkRequest(peerRecord, chunkIndex) {
-        if (!chunkStore.has(chunkIndex)) return;
-        let chunk = chunkStore.get(chunkIndex);
-        if (!chunk && hostFile) {
-            const start = chunkIndex * CONFIG.CHUNK_SIZE;
-            const end = Math.min(hostFile.size, start + CONFIG.CHUNK_SIZE);
-            chunk = await hostFile.slice(start, end).arrayBuffer();
-        }
-        if (chunk) {
-            sendBulkBuffer(peerRecord, chunkIndex, chunk);
+    function queueResponse(peer, msg) {
+        const {index, requestId} = msg;
+        if (!Number.isInteger(requestId) || requestId <= 0 || requestId > 0xffffffff ||
+            !chunkStore.has(index) || peer.seen.has(requestId) || peer.serving.has(index) ||
+            (!peer.outgoing.has(index) && peer.outgoing.size >= CONFIG.MAX_INFLIGHT_PER_PEER)) return;
+        peer.seen.add(requestId);
+        if (peer.seen.size > 256) peer.seen.delete(peer.seen.values().next().value);
+        peer.outgoing.set(index,{index,requestId,mediaId:msg.mediaId,priority:msg.priority===true});
+        pumpUploads();
+    }
+
+    async function serveChunkRequest(peer, msg) {
+        const {index} = msg;
+        peer.serving.add(index);
+        const meta = fileMetadata;
+        let queued = false;
+        try {
+            const start = index * CHUNK_SIZE;
+            const chunk = chunkStore.get(index) ?? await hostFile.slice(start, start + CHUNK_SIZE).arrayBuffer();
+            if (meta !== fileMetadata || !peer.ready || chunk.byteLength !== lengthAt(meta,index)) return;
+            queued = peer.queue.enqueue(frames(msg, chunk, peer.queue.limit), () => {
+                if (meta !== fileMetadata) return;
+                peer.serving.delete(index);
+                peer.bytesSent += chunk.byteLength;
+                peer.chunksSeeded++;
+                updatePeerDiagnosticsTable();
+            });
+        } finally {
+            if (!queued && meta === fileMetadata) peer.serving.delete(index);
         }
     }
 
-    function sendHaveChunksToPeer(peerRecord) {
-        sendBulkMessage(peerRecord, {
-            type: 'HAVE_CHUNKS',
-            chunks: chunkStore.indices()
-        });
-    }
-
-    function broadcastPieceToSwarm(chunkIndex) {
-        const msg = JSON.stringify({ type: 'HAVE_PIECE', index: chunkIndex });
-        for (const [, peer] of swarmPeers) {
-            if (peer.bulkChannel && peer.bulkChannel.readyState === 'open') {
-                sendBulkMessage(peer, msg);
+    function broadcastPieceToSwarm(index) {
+        pendingPieces.add(index);
+        if (announceTimer) return;
+        announceTimer = setTimeout(() => {
+            announceTimer = null;
+            const pieces = [...pendingPieces];
+            pendingPieces.clear();
+            for (const peer of swarmPeers.values()) {
+                if (!peer.ready) continue;
+                for (let i = 0; i < pieces.length; i += 512) {
+                    if (!peer.queue.send({type:'HAVE_CHUNKS', mediaId:fileMetadata.mediaId,
+                        chunks:pieces.slice(i, i + 512)})) {
+                        peer.bulkChannel.close();
+                        break;
+                    }
+                }
             }
-        }
+        }, 25);
+    }
+
+    function retry(peer, index) {
+        peer.inflight.delete(index);
+        peer.windowSize = Math.max(1, Math.floor(peer.windowSize / 2));
+        peer.slowUntil = performance.now()+3000;
+        const previous = retries.get(index);
+        const count = Math.min(5, (previous?.count || 0) + 1);
+        const tried = previous?.tried || new Set();
+        if (tried.size >= 8) tried.clear();
+        tried.add(peer.peerId);
+        retries.set(index, {tried, count, delay:Math.min(15000, CONFIG.REQUEST_TIMEOUT_MS * (count + 1)),
+            resumeAt:performance.now() + (count >= 5 ? 5000 : 0)});
+        if (fileMetadata.type !== 'video/mp4') urgentChunkRequests.add(index);
+        updateDownloadProgressUI();
     }
 
     // --- BitTorrent Swarm Scheduler (Urgent Deadline + Rarest-First) ---
     const retries = new Map();
     let swarmTickScheduled = false;
+    // Refill on channel progress even when a background tab's timers are throttled.
+    const refill = new MessageChannel();
+    refill.port1.onmessage = () => {
+        swarmTickScheduled = false;
+        triggerSwarmScheduler();
+    };
     function scheduleSwarmTick() {
         if (swarmTickScheduled) return;
         swarmTickScheduled = true;
-        setTimeout(() => {
-            swarmTickScheduled = false;
-            triggerSwarmScheduler();
-        }, 16);
+        refill.port2.postMessage(null);
     }
 
-    setInterval(triggerSwarmScheduler, CONFIG.REQUEST_TIMEOUT_MS);
+    setInterval(triggerSwarmScheduler, 500);
     function triggerSwarmScheduler() {
+        if (hostDeparted) updateDownloadProgressUI();
         if (!totalChunksExpected || chunkStore.size >= totalChunksExpected) return;
 
         const now = performance.now();
 
         // 1. Timeout Check: Check for stale inflight requests and re-queue them
         for (const [, peer] of swarmPeers) {
-            for (const [chunkIdx, reqTime] of peer.inflight) {
-                if (now >= reqTime) {
-                    const delay = retries.get(chunkIdx)?.delay || CONFIG.REQUEST_TIMEOUT_MS;
-                    retries.set(chunkIdx, { peer, delay: Math.min(delay * 2, 8000) });
-                    peer.inflight.delete(chunkIdx);
-                    if (!chunkStore.has(chunkIdx)) {
-                        urgentChunkRequests.add(chunkIdx);
-                    }
-                }
+            for (const [index, req] of peer.inflight) {
+                if (now >= req.deadline) retry(peer, index);
             }
         }
 
-        // Fast exit if no peer has available inflight capacity
-        let hasCapacity = false;
-        for (const [, peer] of swarmPeers) {
-            if (peer.bulkChannel && peer.bulkChannel.readyState === 'open' && peer.inflight.size < CONFIG.MAX_INFLIGHT_PER_PEER) {
-                hasCapacity = true;
-                break;
-            }
+        // One receive budget across the mesh. Slow sources shrink their own window.
+        const sources = [...swarmPeers.values()].filter(p => p.ready && p.bulkChannel.readyState === 'open');
+        const wanted = stream.wanted();
+        const movie = fileMetadata.type === 'video/mp4';
+        // A blocked player read need not wait for the background timeout.
+        // Only abandon an unstarted request once, with a free alternate.
+        if (movie) for (const index of wanted) {
+            const owner = sources.find(p=>p.inflight.has(index));
+            const req = owner?.inflight.get(index);
+            if (!req || req.offset || retries.has(index) ||
+                now-req.sent < Math.max(750,2*(owner.responseMs || 0))) continue;
+            if (sources.some(p=>p!==owner && p.hasChunks.has(index) && !(p.slowUntil>now) &&
+                p.inflight.size < Math.floor(p.windowSize))) retry(owner,index);
         }
-        if (!hasCapacity) return;
-
-        // 2. Compute Chunk Rarity across the swarm for missing chunks
-        let missingChunks = [];
-        const rarityMap = new Map(); // chunkIndex -> count of peers possessing it
-
-        for (let i = 0; i < totalChunksExpected; i++) {
-            if (!chunkStore.has(i)) {
-                let peerCount = 0;
-                for (const [, peer] of swarmPeers) {
-                    if (peer.hasChunks.has(i)) peerCount++;
-                }
-                if (peerCount > 0) {
-                    missingChunks.push(i);
-                    rarityMap.set(i, peerCount);
-                }
-            } else {
-                urgentChunkRequests.delete(i);
-            }
+        const busy = new Set(sources.flatMap(p => [...p.inflight.keys()]));
+        const budget = movie ? Math.min(24, sources.length*12) : 12;
+        const capacity = () => sources.some(p=>p.inflight.size < Math.floor(p.windowSize));
+        if (!capacity() || busy.size >= budget) return;
+        const free = sources.filter(p=>p.inflight.size < Math.floor(p.windowSize));
+        const eligible = i => hashes[i] && !chunkStore.has(i) && !busy.has(i) &&
+            !(retries.get(i)?.resumeAt > now) && free.some(p=>p.hasChunks.has(i));
+        let ranked, deadlines;
+        const cursor = stream.cursor();
+        if (movie) {
+            const guests = [myId,...swarmPeers.keys()].filter(id=>id!==hostId).sort();
+            deadlines = chunkScheduler.deadlines({cursor,total:totalChunksExpected,
+                duration:video.duration,rate:video.playbackRate,buffered:bufferedSeconds()});
+            ranked = chunkScheduler.videoOrder({total:totalChunksExpected,cursor,deadlines,
+                wanted,urgent:urgentChunkRequests,guests,self:myId,sources,hostId,eligible});
+        } else {
+            const rarity = new Map();
+            for (let i=0;i<totalChunksExpected;i++)
+                if (eligible(i)) rarity.set(i,sources.filter(p=>p.hasChunks.has(i)).length);
+            ranked = chunkScheduler.rankMissingChunks([...rarity.keys()],urgentChunkRequests,rarity);
         }
-
-        // Sort strategy:
-        // A) Urgent chunks (near current playback / Range header) in strict ascending byte order
-        // B) Rarest-First chunks (lowest peerCount > 0) with random tie-breaker so guests diversify & seed to each other
-        missingChunks = chunkScheduler.rankMissingChunks(
-            missingChunks,
-            urgentChunkRequests,
-            rarityMap
-        );
-
-        // 3. Dispatch requests to capable peers within bounded concurrency
-        for (const [, peer] of swarmPeers) {
-            if (!peer.bulkChannel || peer.bulkChannel.readyState !== 'open') continue;
-
-            while (peer.inflight.size < CONFIG.MAX_INFLIGHT_PER_PEER) {
-                let targetChunk = -1;
-
-                for (const chunkIdx of missingChunks) {
-                    if (retries.get(chunkIdx)?.peer === peer && [...swarmPeers.values()].some(other =>
-                        other !== peer && other.bulkChannel?.readyState === 'open' && other.hasChunks.has(chunkIdx))) continue;
-                    // Check if already requested anywhere in flight
-                    let isAlreadyInflight = false;
-                    for (const [, p] of swarmPeers) {
-                        if (p.inflight.has(chunkIdx)) {
-                            isAlreadyInflight = true;
-                            break;
-                        }
-                    }
-
-                    if (!isAlreadyInflight && peer.hasChunks.has(chunkIdx)) {
-                        targetChunk = chunkIdx;
-                        break;
-                    }
-                }
-
-                if (targetChunk === -1) break;
-
-                peer.inflight.set(targetChunk, now + (retries.get(targetChunk)?.delay || CONFIG.REQUEST_TIMEOUT_MS));
-                try {
-                    peer.bulkChannel.send(JSON.stringify({ type: 'REQUEST_CHUNK', index: targetChunk }));
-                } catch (err) {
-                    peer.inflight.delete(targetChunk);
-                    break;
-                }
-            }
+        for (const index of ranked) {
+            if (busy.size >= budget || !capacity()) break;
+            const state = retries.get(index);
+            const owners = sources.filter(p => p.hasChunks.has(index));
+            const priority = wanted.includes(index) || urgentChunkRequests.has(index) ||
+                (movie && index>=cursor && index<deadlines.end);
+            const peer = chunkScheduler.chooseSource(owners,state,hostId,now,priority);
+            if (!peer) continue;
+            const requestId = ++requestNumber;
+            if (!peer.queue.send({type:'REQUEST_CHUNK', mediaId:fileMetadata.mediaId, index, requestId, priority})) continue;
+            const timeout = Math.max(state?.delay || CONFIG.REQUEST_TIMEOUT_MS,
+                Math.min(12000, (peer.responseMs || 0)*4));
+            peer.inflight.set(index, {requestId, offset:0, sent:now, deadline:now + timeout});
+            busy.add(index);
         }
     }
 
     // --- File Metadata & Loading ---
     async function handleFileMetadata(meta) {
-        if (fileMetadata) return; // Already initialized
-
-        fileMetadata = meta;
-        totalChunksExpected = meta.totalChunks;
-
-        await sendToSW({
-            type: 'INIT',
-            totalChunks: totalChunksExpected,
-            mimeType: meta.type,
-            totalSize: meta.size
-        });
-
-        if (!navigator.serviceWorker.controller) {
-            await new Promise(resolve => navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true }));
+        if (meta.type !== 'video/mp4' || !video.canPlayType('video/mp4')) {
+            showPlayer('Unsupported format. Use a compatible fast-start MP4.');
+            return;
         }
-        elements.videoElement.src = '/stream?' + new URLSearchParams({size: meta.size, type: meta.type || 'video/mp4'});
-        elements.videoElement.load();
-
-        if (elements.fileInfoText) {
-            elements.fileInfoText.innerText = `File: ${meta.name} (${(meta.size / (1024 * 1024)).toFixed(2)} MB, ${totalChunksExpected} chunks)`;
+        clearTimeout(startupTimer);
+        showPlayer('Loading verified MP4 chunks...',true);
+        // Let the scheduler recover a delayed first piece without starting an HTTP
+        // response that would expire before the browser can read the MP4 header.
+        if (!chunkStore.hasPayload(0)) {
+            urgentChunkRequests.add(0);
+            scheduleSwarmTick();
+            startupTimer = setTimeout(() => {
+                if (meta === fileMetadata && !chunkStore.hasPayload(0))
+                    showPlayer('Waiting for the first verified chunk. Retrying automatically.',false,true);
+            }, 15000);
+            return;
         }
-        if (elements.loaderText) {
-            elements.loaderText.innerText = `Swarm file ready: ${meta.name}. Streaming...`;
+        try {
+            const src = await stream.attach(meta);
+            if (meta !== fileMetadata || !src) return;
+            video.src = src;
+            video.load();
+            renderChunkAvailabilityCanvas();
+            scheduleSwarmTick();
+        } catch (error) {
+            if (meta === fileMetadata) showPlayer(error.message, false, true);
         }
-
-        renderChunkAvailabilityCanvas();
-        triggerSwarmScheduler();
     }
 
     // Host file picker handler (lazy on-demand slicing; avoids loading entire 200MB+ file into RAM)
     if (elements.videoFilePicker) {
         elements.videoFilePicker.onchange = async (e) => {
             const file = e.target.files[0];
-            if (!file || !isHost || !socket.send({ type: 'MEDIA_ACTIVE', version: 1, roomId: myRoomId })) return;
-
-            hostFile = file;
-            chunkStore.clear();
-            urgentChunkRequests.clear();
-
-            const totalChunks = Math.ceil(file.size / CONFIG.CHUNK_SIZE);
-
-            fileMetadata = {
-                name: file.name,
-                size: file.size,
-                totalChunks,
-                type: file.type || 'video/mp4'
-            };
-            totalChunksExpected = totalChunks;
-
-            await sendToSW({
-                type: 'INIT',
-                totalChunks,
-                mimeType: fileMetadata.type,
-                totalSize: fileMetadata.size
-            });
-
-            for (let i = 0; i < totalChunks; i++) {
-                chunkStore.addOwned(i);
+            if (!file || !isHost) return;
+            selection?.abort();
+            const controller = selection = new AbortController();
+            elements.fileInfoText.textContent = 'Verifying ' + file.name;
+            let prepared;
+            try {
+                const binary = /\.bin$/i.test(file.name) && (!file.type || file.type === 'application/octet-stream');
+                if (!binary) {
+                    if (!window.isSecureContext || !navigator.serviceWorker)
+                        throw Error('Open this room on HTTPS or localhost for playback.');
+                    const movie = await checkMp4(file, controller.signal);
+                    const mp4 = file.type === 'video/mp4' ? file :
+                        new File([file], file.name, {type:'video/mp4', lastModified:file.lastModified});
+                    prepared = await prepareFile(mp4, controller.signal);
+                    prepared.meta.movie = movie;
+                } else prepared = await prepareFile(file, controller.signal);
+            } catch (error) {
+                if (!controller.signal.aborted) {
+                    elements.fileInfoText.textContent = error.message;
+                    showPlayer(error.message);
+                }
+                return;
             }
-
-            if (elements.videoElement.src.startsWith('blob:')) URL.revokeObjectURL(elements.videoElement.src);
-            elements.videoElement.src = URL.createObjectURL(file);
-            elements.videoElement.load();
-
-            if (elements.videoLoader) {
-                elements.videoLoader.style.opacity = '0';
-                setTimeout(() => { elements.videoLoader.style.display = 'none'; }, 400);
+            if (controller.signal.aborted || !isHost ||
+                !socket.send({type:'MEDIA_ACTIVE', version:1, roomId:myRoomId})) return;
+            const {meta, hashes} = prepared;
+            const {totalChunks} = meta;
+            resetTransfer(meta, hashes, file);
+            for (let i = 0; i < totalChunks; i++) chunkStore.addOwned(i);
+            for (const peer of swarmPeers.values()) announce(peer);
+            if (meta.type === 'application/octet-stream') {
+                elements.fileInfoText.textContent = 'Sharing ' + file.name;
+                updateDownloadProgressUI();
+                return;
             }
+            video.src = URL.createObjectURL(file.slice(0, file.size, 'video/mp4'));
+            video.load();
 
             if (elements.fileInfoText) {
                 elements.fileInfoText.innerText = `Loaded: ${file.name} (${(fileMetadata.size / (1024 * 1024)).toFixed(2)} MB, ${totalChunks} chunks)`;
-            }
-
-            // Broadcast metadata & bitset to all swarm peers
-            for (const [, peer] of swarmPeers) {
-                if (peer.bulkChannel && peer.bulkChannel.readyState === 'open') {
-                    sendBulkMessage(peer, { type: 'METADATA', metadata: fileMetadata });
-                    sendHaveChunksToPeer(peer);
-                }
             }
 
             renderChunkAvailabilityCanvas();
@@ -1010,42 +1130,85 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         };
     }
 
-    // --- Host Authoritative Playout Beacon ---
-    setInterval(() => {
-        if (!isHost || !elements.videoElement) return;
+    function resetTimeline() {
+        syncController.reset({hostId,hostEpoch,roomId:myRoomId,mediaId:fileMetadata?.mediaId});
+        video.playbackRate = currentPlayoutRate = 1;
+        lastRequest = -Infinity;
+        lastSkewMs = 0;
+        syncStateStatus = hostId ? 'Waiting for timeline' : 'No active host';
+        updateTelemetryUI();
+    }
 
-        const beacon = {
-            type: 'SYNC_BEACON',
-            hostTime: elements.videoElement.currentTime,
-            globalTimestamp: getSynchronizedGlobalTime(),
-            playbackRate: elements.videoElement.playbackRate,
-            state: elements.videoElement.paused ? 'paused' : 'playing'
-        };
-
-        const packet = JSON.stringify(beacon);
-        for (const [, peer] of swarmPeers) {
-            if (peer.syncChannel && peer.syncChannel.readyState === 'open') {
-                peer.syncChannel.send(packet);
-            }
+    function requestSnapshot() {
+        const channel = swarmPeers.get(hostId)?.control;
+        if (isHost || !clock.samples.length || !fileMetadata || channel?.readyState !== 'open' ||
+            performance.now()-lastRequest < 750) return;
+        lastRequest = performance.now();
+        try {
+            channel.send(JSON.stringify({type:'SYNC_REQUEST',version:1,roomId:myRoomId,
+                hostEpoch,mediaId:fileMetadata.mediaId}));
+        } catch (error) {
+            console.warn('Cannot request playback snapshot',error);
+            channel.close();
         }
-    }, CONFIG.SYNC_BEACON_INTERVAL_MS);
+    }
 
-    // Host explicit play / pause / seek broadcast
-    function broadcastHostPlayControl(action) {
-        if (!isHost) return;
-        const msg = JSON.stringify({
-            type: 'PLAY_CONTROL',
-            action,
-            currentTime: elements.videoElement.currentTime,
-            globalTimestamp: getSynchronizedGlobalTime()
+    function sendTimeline(action, onlyPeer) {
+        if (!isHost || fileMetadata?.type !== 'video/mp4' || video.readyState < 1 ||
+            !clock.samples.length || video.seeking) return;
+        if (action === 'play' && video.paused || action === 'pause' && !video.paused) return;
+        if (action && action !== 'snapshot') revision++;
+        const packet = JSON.stringify({
+            type:action?'PLAY_CONTROL':'SYNC_BEACON',version:1,roomId:myRoomId,
+            mediaId:fileMetadata.mediaId,hostEpoch,sequence:++sequence,revision,action,
+            sentAt:getSynchronizedGlobalTime(),position:video.currentTime,
+            rate:video.playbackRate,state:video.paused || video.ended ? 'paused':'playing'
         });
-
-        for (const [, peer] of swarmPeers) {
-            if (peer.syncChannel && peer.syncChannel.readyState === 'open') {
-                peer.syncChannel.send(msg);
+        for (const peer of onlyPeer ? [onlyPeer] : swarmPeers.values()) {
+            const channel = action ? peer.control : peer.syncChannel;
+            if (channel?.readyState !== 'open' || (!action && channel.bufferedAmount > 8192)) continue;
+            try { channel.send(packet); }
+            catch (error) {
+                console.warn('Playback channel unavailable', error);
+                if (action) channel.close();
             }
         }
     }
+
+    function receiveTimeline(peer,data,reliable) {
+        if (swarmPeers.get(peer.peerId) !== peer || peer.control?.readyState !== 'open' ||
+            typeof data !== 'string' || data.length > 16384 || fileMetadata?.type !== 'video/mp4') return;
+        let msg;
+        try { msg = JSON.parse(data); } catch { return; }
+        if (isHost) {
+            if (reliable && msg?.type === 'SYNC_REQUEST' && msg.version === 1 &&
+                msg.roomId === myRoomId && msg.mediaId === fileMetadata.mediaId && msg.hostEpoch === hostEpoch &&
+                performance.now()-(peer.lastSnapshot ?? -Infinity)>300) {
+                peer.lastSnapshot = performance.now();
+                sendTimeline('snapshot',peer);
+            }
+            return;
+        }
+        if (peer.peerId !== hostId || !clock.samples.length) return;
+        if (syncController.accept(msg,peer.peerId,getSynchronizedGlobalTime(),reliable)) {
+            applyTimeline();
+        } else if (!syncController.frame || msg?.revision > syncController.frame.revision) {
+            requestSnapshot();
+        }
+    }
+
+    setInterval(() => {
+        if (fileMetadata?.type !== 'video/mp4') return;
+        if (isHost) return sendTimeline();
+        const frame = syncController.frame;
+        if (!frame || getSynchronizedGlobalTime()-frame.sentAt>2000) {
+            if (video.playbackRate !== 1) video.playbackRate = currentPlayoutRate = 1;
+            syncStateStatus = !hostId ? 'No active host' : hostId && swarmPeers.get(hostId)?.control?.readyState === 'open'
+                ? 'Waiting for timeline' : 'Waiting for control channel';
+            updateTelemetryUI();
+            requestSnapshot();
+        }
+    }, CONFIG.SYNC_BEACON_INTERVAL_MS);
 
     const hostPlayback = document.getElementById('hostPlayback');
     function updateHostPlayback() {
@@ -1059,147 +1222,99 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
     for (const event of ['loadedmetadata', 'emptied', 'play', 'pause', 'ended']) {
         elements.videoElement.addEventListener(event, updateHostPlayback);
     }
-    elements.videoElement.addEventListener('canplay', () => {
-        if (elements.videoLoader) elements.videoLoader.style.display = 'none';
+    for (const name of ['waiting','stalled','seeking','playing','pause','canplay','ended','error']) {
+        video.addEventListener(name, () => {
+            if (!video.hasAttribute('src') || fileMetadata?.type !== 'video/mp4') return;
+            if (name === 'playing' || name === 'canplay') {
+                stalledAt = 0;
+                if (!video.error) playerFailure = false;
+            }
+            if (['waiting','seeking','stalled','error'].includes(name)) markStall();
+            if (name === 'error' && video.error) {
+                if (video.error.code === 3) stalledAt = 0;
+                showPlayer(video.error.code === 3 ? 'Unsupported format or MP4 decoding failed.' :
+                    'Playback interrupted. Check the source and retry.',false,true);
+                return;
+            }
+            if (playerFailure || !enablePlayback.classList.contains('hidden')) return;
+            if (video.ended) showPlayer('Playback ended');
+            else if (video.seeking || video.readyState < 3)
+                showPlayer(video.readyState ? 'Buffering verified chunks...' : 'Loading MP4...',true);
+            else showPlayer(video.paused ? 'Ready - Paused' : 'Playing');
+        });
+    }
+    video.addEventListener('timeupdate',() => {
+        if (video.readyState>=3 && !video.seeking && !video.paused) {
+            stalledAt = reloads = 0;
+        }
+        updateDownloadProgressUI();
     });
-    elements.videoElement.onplay = () => { if (isHost) broadcastHostPlayControl('play'); };
-    elements.videoElement.onpause = () => { if (isHost) broadcastHostPlayControl('pause'); };
-    elements.videoElement.onseeked = () => { if (isHost) broadcastHostPlayControl('seek'); };
+    video.addEventListener('progress',updateDownloadProgressUI);
+    retryPlayback.onclick = () => {
+        if (!fileMetadata) return;
+        if (!isHost) { reloads = 0; retryStream(); }
+        else {
+            showPlayer('Reloading...',true);
+            video.load();
+        }
+    };
+    video.onplay = () => sendTimeline('play');
+    video.onpause = () => sendTimeline('pause');
+    video.onended = () => sendTimeline('pause');
+    video.onseeked = () => sendTimeline('seek');
+    video.onloadedmetadata = () => isHost ? sendTimeline('snapshot') : requestSnapshot();
+    video.addEventListener('canplay', () => {
+        if (!isHost && syncController.frame) applyTimeline();
+    });
+    for (const name of ['waiting','seeking','pause']) {
+        video.addEventListener(name, () => {
+            if (isHost) return;
+            syncController.resetFilter();
+            video.playbackRate = currentPlayoutRate = 1;
+        });
+    }
 
-    const enablePlayback = document.getElementById('enablePlayback');
     function playAsGuest() {
-        elements.videoElement.play().catch(error => {
-            if (error.name === 'NotAllowedError') enablePlayback.classList.remove('hidden');
+        const src = video.src;
+        video.play().catch(error => {
+            if (src !== video.src || error.name === 'AbortError') return;
+            if (error.name === 'NotAllowedError') {
+                enablePlayback.classList.remove('hidden');
+                showPlayer('Playback blocked. Select Enable synchronized playback.');
+            } else showPlayer('Playback failed. Check the MP4 and retry.',false,true);
         });
     }
     enablePlayback.onclick = playAsGuest;
-    elements.videoElement.addEventListener('playing', () => enablePlayback.classList.add('hidden'));
+    video.addEventListener('playing', () => {
+        enablePlayback.classList.add('hidden');
+        showPlayer('Playing');
+    });
 
-    function handlePlayControl(msg) {
-        if (isHost || elements.videoElement.readyState < 1) return; // Beacons replay the host state once ready.
-
-        if (msg.action === 'play') {
-            if (elements.videoElement.readyState >= 3) elements.videoElement.currentTime = msg.currentTime;
-            playAsGuest();
-        } else if (msg.action === 'pause') {
-            elements.videoElement.currentTime = msg.currentTime;
-            elements.videoElement.pause();
-        } else if (msg.action === 'seek') {
-            elements.videoElement.currentTime = msg.currentTime;
+    function applyTimeline() {
+        if (isHost || playerFailure || !video.hasAttribute('src')) return;
+        if (syncController.frame.state === 'paused') enablePlayback.classList.add('hidden');
+        const now = getSynchronizedGlobalTime();
+        const target = projectedPosition(syncController.frame,now,video.duration);
+        const ranges = video.buffered;
+        let targetReady = false;
+        for (let i=0; i<ranges.length; i++) {
+            if (ranges.start(i)<=target && ranges.end(i)>=Math.min(video.duration,target+0.25))
+                targetReady = true;
         }
-    }
-
-    let lastHardSeekAt = 0;
-
-    function areChunksReadyAroundTime(targetTime, count = 8) {
-        const duration = elements.videoElement.duration;
-        if (!duration || !totalChunksExpected || !Number.isFinite(duration)) return false;
-        const ratio = Math.min(1, Math.max(0, targetTime / duration));
-        const startIdx = Math.floor(ratio * totalChunksExpected);
-        const endIdx = Math.min(totalChunksExpected - 1, startIdx + count);
-        for (let i = startIdx; i <= endIdx; i++) {
-            if (!chunkStore.has(i)) return false;
+        const decision = syncController.step({now,position:video.currentTime,duration:video.duration,
+            paused:video.paused,seeking:video.seeking,buffering:video.readyState<3,
+            activation:!enablePlayback.classList.contains('hidden'),targetReady});
+        if (decision.pause) video.pause();
+        if (decision.seek !== undefined) {
+            video.currentTime = decision.seek;
+            if (decision.corrective) hardSeekCount++;
         }
-        return true;
-    }
-
-    function prioritizeChunksAroundTime(targetTime) {
-        const duration = elements.videoElement.duration;
-        if (!duration || !totalChunksExpected || !Number.isFinite(duration)) return;
-        const ratio = Math.min(1, Math.max(0, targetTime / duration));
-        const startIdx = Math.floor(ratio * totalChunksExpected);
-        const endIdx = Math.min(totalChunksExpected - 1, startIdx + CONFIG.PREFETCH_LOOKAHEAD_CHUNKS);
-        let added = false;
-        for (let i = startIdx; i <= endIdx; i++) {
-            if (!chunkStore.has(i) && !urgentChunkRequests.has(i)) {
-                urgentChunkRequests.add(i);
-                added = true;
-            }
-        }
-        if (added) scheduleSwarmTick();
-    }
-
-    // --- Predictive Rate-Stretching Controller (Adaptive Media Playout) ---
-    function handleSyncBeacon(beacon) {
-        if (isHost) return; // Follower-only logic
-
-        const nowGlobal = getSynchronizedGlobalTime();
-        // Project where the host video should be right now
-        const projectedHostTime = projectHostTime(
-            beacon,
-            nowGlobal,
-            ntpSamples.length
-        );
-
-        // Skew = Local Current Time - Host Target Time
-        // Positive: local is running ahead of host
-        // Negative: local is lagging behind host
-        const skewSec = elements.videoElement.currentTime - projectedHostTime;
-        const absSkewSec = Math.abs(skewSec);
-        lastSkewMs = Math.round(skewSec * 1000);
-
-        // Match state first (pause / play)
-        if (beacon.state === 'paused' && !elements.videoElement.paused) {
-            elements.videoElement.pause();
-            elements.videoElement.currentTime = projectedHostTime;
-            updateTelemetryUI();
-            return;
-        } else if (beacon.state === 'playing' && elements.videoElement.paused) {
-            if (elements.videoElement.readyState >= 3 && enablePlayback.classList.contains('hidden')) playAsGuest();
-            syncStateStatus = elements.videoElement.readyState < 3 ? 'Buffering' : 'Starting';
-            updateTelemetryUI();
-            return;
-        }
-
-        if (!canApplyMediaState(elements.videoElement.readyState, elements.videoElement.seeking)) {
-            currentPlayoutRate = 1.0;
-            elements.videoElement.playbackRate = 1.0;
-            syncStateStatus = 'Buffering';
-            updateTelemetryUI();
-            return;
-        }
-
-        // 1. Zone A: Large Drift or Major Seek (> HARD_SEEK_THRESHOLD_S)
-        // Wait until chunks around target position are in chunkStore before seeking, so we don't seek into unbuffered void.
-        if (absSkewSec > CONFIG.HARD_SEEK_THRESHOLD_S) {
-            if (areChunksReadyAroundTime(projectedHostTime, 8) && (Date.now() - lastHardSeekAt > 3000)) {
-                elements.videoElement.currentTime = projectedHostTime;
-                elements.videoElement.playbackRate = 1.0;
-                currentPlayoutRate = 1.0;
-                lastHardSeekAt = Date.now();
-                hardSeekCount++;
-                syncStateStatus = 'Hard Seek Reset';
-            } else {
-                prioritizeChunksAroundTime(projectedHostTime);
-                const correction = syncController.evaluate(skewSec);
-                currentPlayoutRate = parseFloat(correction.playbackRate.toFixed(3));
-                elements.videoElement.playbackRate = currentPlayoutRate;
-                syncStateStatus = skewSec < 0
-                    ? `Catching Up (+${(CONFIG.MAX_RATE_DEVIATION * 100).toFixed(0)}%)`
-                    : `Slowing Down (-${(CONFIG.MAX_RATE_DEVIATION * 100).toFixed(0)}%)`;
-            }
-        }
-        // 2. Zone B: Deadband / Near Perfect Sync (<= 30 ms) -> Natural 1.0x Rate
-        else if (absSkewSec <= CONFIG.DEADBAND_THRESHOLD_S) {
-            const correction = syncController.evaluate(skewSec);
-            elements.videoElement.playbackRate = correction.playbackRate;
-            currentPlayoutRate = correction.playbackRate;
-            syncStateStatus = correction.status;
-        }
-        // 3. Zone C: Smooth Proportional Playout Rate Stretching (30 ms to HARD_SEEK_THRESHOLD_S)
-        else {
-            const correction = syncController.evaluate(skewSec);
-            const adjustment = Math.abs(correction.playbackRate - 1.0);
-            currentPlayoutRate = parseFloat(correction.playbackRate.toFixed(3));
-            syncStateStatus = skewSec < 0
-                ? `Stretching (+${(adjustment * 100).toFixed(1)}%)`
-                : `Compressing (-${(adjustment * 100).toFixed(1)}%)`;
-
-            elements.videoElement.playbackRate = currentPlayoutRate;
-        }
-
-        // Send telemetry back to host/peers
-        recordTelemetry(lastSkewMs, currentPlayoutRate, syncStateStatus);
+        if (decision.play && !video.ended) playAsGuest();
+        if (video.playbackRate !== decision.playbackRate) video.playbackRate = decision.playbackRate;
+        currentPlayoutRate = decision.playbackRate;
+        lastSkewMs = Math.round((decision.skew ?? 0)*1000);
+        syncStateStatus = decision.status;
+        if (decision.skew !== undefined) recordTelemetry(lastSkewMs,currentPlayoutRate,syncStateStatus);
         updateTelemetryUI();
     }
 
@@ -1216,8 +1331,8 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
             chunksOwned: chunkStore.size,
             totalChunks: totalChunksExpected,
             peersCount: swarmPeers.size,
-            rttMs: ntpRtt,
-            offsetMs: Math.round(ntpOffset)
+            rttMs: Math.round(clock.rtt),
+            offsetMs: Math.round(clock.offset)
         });
     }
 
@@ -1250,8 +1365,43 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
     }
 
     // --- UI Update Helpers ---
+    function bufferedSeconds() {
+        for (let i=0;i<video.buffered.length;i++) {
+            if (video.buffered.start(i)<=video.currentTime && video.buffered.end(i)>=video.currentTime)
+                return video.buffered.end(i)-video.currentTime;
+        }
+        return 0;
+    }
+
     function updateDownloadProgressUI() {
         if (!totalChunksExpected) return;
+        if (hostDeparted) {
+            const sources = [...swarmPeers.values()].filter(p=>p.ready && p.bulkChannel.readyState==='open');
+            const missing = chunkScheduler.missingCoverage(totalChunksExpected,chunkStore,hashes,sources);
+            const state = missing ? missing+' unavailable (no connected source or verification hash). Cannot finish with current peers.'
+                : chunkStore.size===totalChunksExpected ? 'File verified locally.' : 'Remaining chunks advertised by guests.';
+            elements.swarmStatsText.textContent = 'Host left. '+chunkStore.size+'/'+totalChunksExpected+' chunks. '+state;
+            return;
+        }
+        if (!isHost && fileMetadata.type === 'video/mp4') {
+            const buffered = bufferedSeconds();
+            const percent = Math.floor(100*chunkStore.size/totalChunksExpected);
+            const waiting = stream.wanted()[0];
+            elements.swarmStatsText.textContent = 'Downloaded: '+chunkStore.size+'/'+totalChunksExpected+
+                ' chunks ('+percent+'%) | Buffered: '+buffered.toFixed(1)+' s'+
+                (waiting !== undefined ? ' | Waiting for chunk '+waiting : '')+
+                (retries.size ? ' | Retrying '+retries.size : '');
+            return;
+        }
+        if (retries.size) {
+            elements.swarmStatsText.textContent = 'Downloaded: ' + chunkStore.size + '/' + totalChunksExpected +
+                ' chunks. Retrying ' + retries.size + ' automatically.';
+            return;
+        }
+        if (!isHost && fileMetadata.type === 'application/octet-stream' && chunkStore.size === totalChunksExpected) {
+            elements.swarmStatsText.textContent = 'Verified ' + fileMetadata.name + ' (' + chunkStore.size + ' chunks)';
+            return;
+        }
         const percent = Math.round((chunkStore.size / totalChunksExpected) * 100);
         if (elements.swarmStatsText) {
             elements.swarmStatsText.innerText = `Downloaded: ${chunkStore.size}/${totalChunksExpected} chunks (${percent}%) | Seeding active`;

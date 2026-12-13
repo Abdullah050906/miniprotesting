@@ -53,8 +53,8 @@ test('RoomManager promotes first remaining peer on host departure', () => {
 });
 
 test('Clock pong retains existing protocol fields', () => {
-    const pong = createClockPong(123.4, 5000);
-    assert.deepEqual(pong, { type: 'NTP_PONG', t1: 123.4, t2: 5000 });
+    const pong = createClockPong(123.4, 5000, 5002);
+    assert.deepEqual(pong, { type: 'NTP_PONG', t1: 123.4, t2: 5000, t3: 5002 });
 });
 
 test('State compaction preserves critical updates and coalesces redundant types', () => {
