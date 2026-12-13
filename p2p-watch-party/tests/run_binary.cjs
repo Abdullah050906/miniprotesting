@@ -1,10 +1,12 @@
+const dbDir=require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(),'watch-test-'));
+process.env.WATCH_DB=require('node:path').join(dbDir,'rooms.sqlite');
 // Launch two disposable local Chrome profiles. CHROME_PATH overrides Windows default.
 const {spawn} = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const {once} = require('node:events');
 const {setTimeout:delay} = require('node:timers/promises');
-const {server,wss} = require('../server/index');
+const {server,wss,database} = require('../server/index');
 const browsers = [];
 async function chrome() {
     const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'bulk-test-'));
@@ -42,6 +44,19 @@ async function main() {
             {stdio:'inherit',windowsHide:true,timeout:suite==='soak'?2100000:420000});
         const [code] = await once(child,'exit');
         if (code !== 0) process.exitCode = 1;
+        if (suite==='sync' && code===0) {
+            const assert=require('node:assert/strict');
+            const events=database.db.prepare('SELECT kind,body FROM events ORDER BY ordinal').all();
+            const controls=events.filter(e=>e.kind==='PLAY_CONTROL').map(e=>JSON.parse(e.body));
+            const media=JSON.parse(events.find(e=>e.kind==='MEDIA_ACTIVE').body);
+            assert.match(media.digest,/^[a-f0-9]{64}$/);
+            for (const action of ['play','pause','seek','snapshot'])
+                assert.ok(controls.some(d=>d.action===action && d.mediaId===media.mediaId),action);
+            assert.ok(controls.every((d,i)=>i===0 || d.sequence>controls[i-1].sequence));
+            assert.ok(events.every(e=>e.body.length<1024 && !/sdp|inviteToken|resumeToken/.test(e.body)));
+            assert.ok(database.writes>0);
+            console.log('Committed controls',controls.length,'diagnostic rows written',database.writes);
+        }
     }
 }
 main().catch(e=>{console.error(e);process.exitCode=1}).finally(async()=>{
@@ -61,6 +76,6 @@ main().catch(e=>{console.error(e);process.exitCode=1}).finally(async()=>{
             process.exitCode=1;
         }
     }
-    wss.close();
+    wss.close(()=>fs.rmSync(dbDir,{recursive:true,force:true}));
     server.close();
 });

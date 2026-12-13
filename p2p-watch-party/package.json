@@ -9,6 +9,7 @@
     "benchmark": "node tests/run_all_benchmarks.js"
   },
   "dependencies": {
+    "better-sqlite3": "^13.2.0",
     "express": "^4.19.2",
     "ws": "^8.16.0"
   }

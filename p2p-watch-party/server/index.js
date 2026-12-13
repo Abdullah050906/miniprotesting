@@ -4,17 +4,29 @@ const WebSocket = require('ws');
 const path = require('path');
 const { RoomManager } = require('./room-manager');
 const { createSignalingHandler } = require('./signaling');
-const { InMemoryDatabase } = require('./database');
+const { Repository } = require('./database');
 
 const app = express();
 const server = http.createServer(app);
 const wss = new WebSocket.Server({ server, maxPayload: 65536 });
-const roomManager = new RoomManager();
-const database = new InMemoryDatabase();
+const database = new Repository(process.env.WATCH_DB || path.join(__dirname,'../data/rooms.sqlite'));
+const roomManager = new RoomManager(database,process.env.WATCH_COMPACTION!=='off');
+const flush = setInterval(()=>{
+    try { roomManager.compactor.flush(); }
+    catch (err) { console.error('Progress write failed',err); }
+},20);
+flush.unref();
 
 app.use(express.static(path.join(__dirname, '..', 'public')));
 
 wss.on('connection', createSignalingHandler(roomManager));
+
+const maintenance=setInterval(()=>{
+    try {
+        database.maintain();
+    } catch (err) { console.error('Database maintenance failed',err); }
+},60000);
+maintenance.unref();
 
 const heartbeatInterval = setInterval(() => {
     wss.clients.forEach(ws => {
@@ -23,12 +35,17 @@ const heartbeatInterval = setInterval(() => {
             return ws.terminate();
         }
         ws.isAlive = false;
-        ws.ping();
+        if (ws.readyState===1) ws.probe();
     });
 }, 30000);
 
 wss.on('close', () => {
     clearInterval(heartbeatInterval);
+    clearInterval(flush);
+    clearInterval(maintenance);
+    for (const room of roomManager.rooms.values()) for (const r of room.resumes.values()) clearTimeout(r.timer);
+    roomManager.compactor.flush(Infinity);
+    database.close();
 });
 
 app.get('/api/status', (req, res) => {
@@ -50,14 +67,24 @@ app.get('/api/status', (req, res) => {
     });
 });
 
+function shutdown() {
+    if (!server.listening) return;
+    server.close();
+    for (const ws of wss.clients) ws.close(1001,'Server restarting');
+    wss.close();
+}
+
 const PORT = process.env.PORT || 3000;
 if (require.main === module) {
+    process.once('SIGTERM',shutdown);
+    process.once('SIGINT',shutdown);
     server.listen(PORT, () => {
         console.log(`[P2P Mesh Signaling & NTP Server] Running on http://localhost:${PORT}`);
     });
 }
 
 module.exports = {
+    shutdown,
     app,
     server,
     rooms: roomManager.rooms,

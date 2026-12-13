@@ -82,3 +82,26 @@ Status: proposed decisions for architecture review. Approval is required before 
 - **Decision:** Follow approved PRD: 64 KiB chunks; auto playback rate 0.92×–1.08×; deadband <30 ms; smooth correction through 1000 ms; hard-seek only above 1000 ms when data is ready.
 - **Trade-offs:** Changes will be needed in current code. Chunk size should be revisited only with measured benchmark evidence and an approved requirement revision.
 - **Consequences:** Real controller tests must import the actual module. Legacy benchmark/simulation labels must not imply these requirements have been met.
+
+## ADR-006/007 implementation contract - 2026-12-13
+
+One Node signaling process owns a local better-sqlite3 database (data/rooms.sqlite under p2p-watch-party, WATCH_DB overrides it). Keep it outside public and version control. Use WAL, foreign keys, FULL synchronization, user_version migrations and synchronous transactions. No external service or browser database is involved.
+
+| Fields | Author | Retention and conflict rule |
+|---|---|---|
+| Room generation, creation, expiry, membership, roles, peer identity, host and epoch | Server only, after admission or departure | Durable snapshot and append-only transition in one transaction. Room version orders membership. Fresh generation on name reuse. |
+| Display name, chat text | Admitted sender for self only | Durable membership and chat events. Server supplies identity and receipt time. Deduplicate by generation, peer and v1 message ID. Identical text with a new ID is a new message. |
+| Media ID, SHA-256 of concatenated lowercase per-piece hashes, playback action, position, rate, state | Current host only | Durable metadata and ordered commands or snapshots. Check epoch, current media and increasing sequence. WebRTC remains authoritative for live delivery. Never replay a historical command into a new live epoch. |
+| Integrity failure index | Reporting member, for current media only | Durable observation, never proof against another peer. Server records authorization failures separately. |
+| Download count and buffered milliseconds | Each admitted peer for itself | Replaceable diagnostic snapshot per room generation, media, peer and type. Retain highest sequence and covered receipt interval. No client may write another peer's fields. |
+| Sockets, SDP/ICE, raw invites and resume tokens, live RTT, clock samples, pending diagnostic windows, beacons, chunk maps, media and keys | Live transports and local players | Ephemeral. Only one-way verifiers of random resume capabilities survive for restart. No files, chunks or hash pages enter SQLite. |
+
+A version vector compares component counters to identify causal dominance, equality or concurrency. Only mergeable metadata can use this rule. Preserve concurrent candidates and choose one deterministically by a logical last-write-wins (LWW) order of logical timestamp then author ID. Duplicate dots are idempotent, conflicting reuse is invalid. Single-author diagnostics reduce to one sequence. Never use client wall clocks or LWW for host authority, chat, membership or commands.
+
+Replace only diagnostic snapshots. Measure WebSocket ping/pong RTT on the server. Use 250 ms below 100 ms, 1000 ms below 300 ms and 3000 ms otherwise, anchored at first pending receipt. Critical events commit independently before server publication. No batching of WebRTC controls, signaling, chat or security events. A crash can lose an uncommitted diagnostic window. A failed durable write must be visible and must not publish success.
+
+On startup recover unexpired rooms as disconnected metadata, fence old authority by advancing epoch and require fresh connections with valid resume proof. Rotate invites. Do not infer a media source, issue playback commands or auto-promote a media host from stored state. Expire abandoned recovery records and prune closed generations according to retention. Last committed control is historical. No offline delivery guarantee for unacknowledged client events.
+
+Schema v1 uses a unique open name per random room generation. Each room mutation compares the database revision as well as membership version. Event ordinals order committed records. Diagnostics upsert only on higher sequence. The metadata repository stores concurrent vector maxima and chooses the highest logical stamp, breaking ties by lexically greatest author ID. This is an internal API. No live multi-author field or arbitrary vector mutation is exposed to browsers.
+
+Active snapshots have a 24-hour lease refreshed before the final 12 hours. Disconnected peers have 15 seconds to resume, including after recovery of an active snapshot. A room with only disconnected members expires with the last proof. Closed generations retain events for 24 hours, with minute-based cleanup. Startup removes expired generations, including abandoned rooms, and cascades to dependent rows. A clean departure already fences the host. Recovery increments the host epoch only if a host is still recorded.

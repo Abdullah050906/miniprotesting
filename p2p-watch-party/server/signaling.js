@@ -9,7 +9,10 @@ const roomName = value => string(value, 80) && /^[\w-]{1,64}$/.test(value.trim()
 const fields = {
     CREATE_ROOM: ['roomId', 'displayName', 'role'],
     JOIN_ROOM: ['roomId', 'displayName', 'role', 'inviteToken', 'resumeToken'],
-    LEAVE_ROOM: ['roomId'], GET_INVITE: ['roomId'], MEDIA_ACTIVE: ['roomId'],
+    LEAVE_ROOM: ['roomId'], GET_INVITE: ['roomId'], MEDIA_ACTIVE: ['roomId','mediaId','digest','hostEpoch','sequence'],
+    PLAY_CONTROL: ['roomId','mediaId','hostEpoch','sequence','action','position','state','rate'],
+    PEER_PROGRESS: ['roomId','mediaId','sequence','chunks','bufferedMs'],
+    CHUNK_INTEGRITY: ['roomId','mediaId','index'],
     SIGNAL: ['roomId', 'target', 'payload'], ROOM_CHAT: ['roomId', 'text', 'sender'],
     NTP_PING: ['t1', 't0']
 };
@@ -62,6 +65,21 @@ function validate(data) {
         if (data.role !== undefined && !['host','guest'].includes(data.role)) return 'INVALID_ROLE';
         for (const value of [data.inviteToken, data.resumeToken]) if (value !== undefined && !id(value)) return 'INVALID_TOKEN';
     }
+    const positive=n=>Number.isSafeInteger(n) && n>0;
+    const count=n=>Number.isSafeInteger(n) && n>=0 && n<=16384;
+    if (['PLAY_CONTROL','MEDIA_ACTIVE','PEER_PROGRESS','CHUNK_INTEGRITY'].includes(data.type)) {
+        if (data.type==='MEDIA_ACTIVE' && keys(data,['roomId','version','type'])) return;
+        if (!id(data.mediaId) || data.type!=='CHUNK_INTEGRITY' && !positive(data.sequence)) return 'INVALID_STATE';
+        if (data.type==='PEER_PROGRESS' && (!count(data.chunks) || !Number.isSafeInteger(data.bufferedMs) ||
+            data.bufferedMs<0 || data.bufferedMs>86400000)) return 'INVALID_PROGRESS';
+        if (data.type==='CHUNK_INTEGRITY' && (!count(data.index) || data.index>=16384)) return 'INVALID_INDEX';
+        if (['MEDIA_ACTIVE','PLAY_CONTROL'].includes(data.type) && !positive(data.hostEpoch)) return 'INVALID_EPOCH';
+        if (data.type==='MEDIA_ACTIVE' && (typeof data.digest!=='string' || !/^[0-9a-f]{64}$/.test(data.digest)))
+            return 'INVALID_DIGEST';
+        if (data.type==='PLAY_CONTROL' && (!['play','pause','seek','snapshot'].includes(data.action) ||
+            !['playing','paused'].includes(data.state) || !Number.isFinite(data.position) || data.position<0 ||
+            !Number.isFinite(data.rate) || data.rate<=0 || data.rate>16)) return 'INVALID_CONTROL';
+    }
     if (data.type === 'ROOM_CHAT' && (!string(data.text, 2000) || !data.text.trim() ||
         data.sender !== undefined && !string(data.sender, 80))) return 'INVALID_CHAT';
     if (data.type === 'SIGNAL' && (!id(data.target) || !validSignal(data.payload))) return 'INVALID_SIGNAL';
@@ -71,12 +89,25 @@ function createSignalingHandler(manager) {
     return function handleConnection(ws) {
         ws.clientId = 'peer_' + randomUUID();
         ws.isAlive = true;
-        ws.on('pong', () => { ws.isAlive = true; });
+        ws.probe=()=>{
+            ws.nonce=randomUUID();
+            ws.probedAt=performance.now();
+            ws.ping(ws.nonce);
+        };
+        ws.on('pong', bytes=>{
+            if (!ws.nonce || bytes.toString()!==ws.nonce) return;
+            ws.isAlive=true;
+            ws.nonce=null;
+            ws.rtt=performance.now()-ws.probedAt;
+            try { manager.compactor.adapt(ws.clientId,ws.rtt); }
+            catch (err) { console.error('RTT flush failed',err); }
+        });
+        ws.probe();
         const send = data => ws.send(JSON.stringify(data));
         const error = code => send({ type: 'PROTOCOL_ERROR', code });
-        send({ type: 'WELCOME', clientId: ws.clientId, protocolVersion: 1, serverTime: Date.now() });
+        send({ type: 'WELCOME', clientId: ws.clientId, protocolVersion: 1, durableState:1, serverTime: Date.now() });
         let start = Date.now(), count = 0;
-        ws.on('message', (raw, binary) => {
+        function handle(raw,binary) {
             const receivedAt = Date.now();
             if (ws.readyState !== 1) return;
             if (Date.now() - start >= 1000) { start = Date.now(); count = 0; }
@@ -102,14 +133,19 @@ function createSignalingHandler(manager) {
             case 'SIGNAL':
                 if (!manager.relaySignal(ws.clientId, data.target, data.payload)) error('TARGET_UNAVAILABLE');
                 break;
-            case 'ROOM_CHAT': manager.broadcastChat(ws.clientId, data.text); break;
+            case 'ROOM_CHAT':
+            case 'MEDIA_ACTIVE':
+            case 'PLAY_CONTROL':
+            case 'CHUNK_INTEGRITY':
+            case 'PEER_PROGRESS': {
+                const denied=manager.record(ws,room,data,messageId);
+                if (denied) send({type:'PROTOCOL_ERROR',code:denied,messageId});
+                else if (messageId && data.type!=='PEER_PROGRESS') send({type:'COMMITTED',messageId});
+                break;
+            }
             case 'LEAVE_ROOM':
                 manager.removeClient(ws);
                 send({ type: 'LEFT_ROOM', roomId });
-                break;
-            case 'MEDIA_ACTIVE':
-                if (room.hostId !== ws.clientId) return error('HOST_REQUIRED');
-                room.mediaActive = true;
                 break;
             case 'GET_INVITE':
                 if (Date.now() >= room.expiresAt) {
@@ -118,10 +154,23 @@ function createSignalingHandler(manager) {
                 }
                 send({ type: 'INVITE', roomId, inviteToken: room.inviteToken, expiresAt: room.expiresAt });
             }
+        }
+        ws.on('message',(raw,binary)=>{
+            try { handle(raw,binary); }
+            catch (err) {
+                console.error('Signaling transaction failed',err);
+                if (ws.readyState===1) error('PERSISTENCE_FAILED');
+            }
         });
-        ws.on('close', () => manager.removeClient(ws, true));
-        // ws sends the protocol close frame on a parser error; let close own cleanup.
-        ws.on('error', () => manager.removeClient(ws, true));
+        function detach() {
+            try { manager.removeClient(ws,true); }
+            catch (err) {
+                console.error('Disconnect transaction failed',err);
+                setTimeout(detach,1000).unref();
+            }
+        }
+        ws.on('close',detach);
+        ws.on('error',err=>console.warn('Socket error',err.message));
     };
 }
 module.exports = { createSignalingHandler, validate, unpack };

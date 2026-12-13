@@ -151,3 +151,5 @@ Tasks are intentionally small. Implement in dependency order, preserving green t
 T04 through T07 and T13 now cover server clock exchange, authority, media-bound timeline sequencing, reliable playback actions, beacon filtering and bounded correction. Short controlled measurements and limitations are in PROGRESS.md and SYNC_MEASUREMENTS.csv. The 30-minute multi-device run, verified media-host promotion and the separate large-file transfer investigation remain open.
 
 2026-12-13 - T09, T12, T16 and T18 now have local Chrome evidence for priority scheduling, guest seeding, late joins, partial distribution on host loss, ten startups and a two-browser 30-minute run. See PROGRESS.md and PLAYBACK_SOAK.csv. Cross-network fairness and automatic promotion of a verified replacement host remain unverified.
+
+2026-12-13 - T14 and T15 implemented for the single-process Node signaling service. SQLite WAL, schema v1, guarded revisions, server event journal, diagnostic coalescing, live restart and browser checks are covered in PROGRESS.md. No automatic media-source restoration, multi-server coordination or physical WAN validation.

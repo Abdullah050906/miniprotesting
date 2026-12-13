@@ -107,7 +107,7 @@ The system includes automated reproducible benchmarks comparing the naive baseli
 ## 5. Getting Started & Setup Guide
 
 ### Prerequisites
-- Node.js (v18+ recommended; tested on v24)
+- Node.js 22 or newer (tested on v24). Install dependencies with npm install before starting. The native better-sqlite3 module needs a compatible build for your platform.
 - Modern Web Browser (Chrome, Edge, Firefox, Brave, Safari)
 
 ### Installation
@@ -187,3 +187,11 @@ node tests/run_all_benchmarks.js
 - **[10]** V. Sharma et al., "Peer-to-Peer Communication using Web Sockets and Web RTC," in *Proc. 2024 IEEE INNOCOMP*, 2024, pp. 586–591.
 - **[11]** V. Singh, S. Ahsan, and J. Ott, "Performance Evaluation of WebRTC Data Channels," in *Proc. 2015 IEEE ISCC*, 2015, pp. 788–793.
 - **[12]** M. Montagud, P. Cesar, F. Boronat, and J. Jansen, Eds., *MediaSync: Handbook on Multimedia Synchronization*, Springer, 2018.
+
+### Signaling state and recovery
+
+Run one Node process per local SQLite file. By default the app creates p2p-watch-party/data/rooms.sqlite. WATCH_DB selects another private writable location. Keep the database, WAL and shared memory files outside the web root. Chat text, display names and control metadata are stored locally in plaintext. Restrict access to the server account. No video content or raw access tokens are stored.
+
+On a quick restart, reconnect with the same browser session. A disconnected membership has a 15-second resume window. Invites rotate after restart. With active media the recovered room has no authorized media source. Create a new room and select the original file to resume sharing. History is retained for server recovery and diagnostics, not automatically played or shown as new chat.
+
+Only peer progress reports are batched. WATCH_COMPACTION=off disables this for comparison. From p2p-watch-party, run node --test tests/*.test.js and node tests/state_benchmark.cjs. See docs/DECISIONS.md and docs/PROGRESS.md in the repository root for ownership and measurements.

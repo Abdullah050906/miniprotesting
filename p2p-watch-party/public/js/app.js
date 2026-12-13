@@ -10,7 +10,7 @@
  * - Research Benchmark Telemetry Logging & CSV Export
  */
 
-import { CHUNK_SIZE, PAGE, BulkQueue, frames, lengthAt, prepareFile, receiveFrame, validMetadata } from './binary-transfer.js';
+import { CHUNK_SIZE, sha256, PAGE, BulkQueue, frames, lengthAt, prepareFile, receiveFrame, validMetadata } from './binary-transfer.js';
 import {playerStream, checkMp4} from './player-stream.js';
 import { ChunkStore } from './chunk-store.js';
 import { createInviteDialog } from './room-invite.js';
@@ -189,6 +189,22 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
 
     // --- WebSocket Signaling & NTP Setup (with auto-reconnect) ---
     const wsProtocol = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
+    let durableState=false, progressSequence=0, lastProgress='';
+    const awaitingCommit=new Map();
+    function durable(message) {
+        if (!socket.send({...message,version:1,roomId:myRoomId})) {
+            addChatMessage('System','Disconnected. '+message.type+' could not be saved.');
+            return false;
+        }
+        if (durableState) {
+            const key=String(socket.messageNumber);
+            awaitingCommit.set(key,setTimeout(()=>{
+                awaitingCommit.delete(key);
+                addChatMessage('System','Server did not confirm '+message.type+'. Check the connection.');
+            },10000));
+        }
+        return true;
+    }
     let ntpIntervalId = null;
     const socket = new SignalingClient(`${wsProtocol}${window.location.host}`, {
         onOpen: () => {
@@ -214,7 +230,18 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         },
         onMessage: async (msg) => {
             switch (msg.type) {
+                case 'COMMITTED':
+                    clearTimeout(awaitingCommit.get(msg.messageId));
+                    awaitingCommit.delete(msg.messageId);
+                    break;
+                case 'PEER_PROGRESS': {
+                    const peer=swarmPeers.get(msg.peerId);
+                    if (peer && fileMetadata?.mediaId===msg.mediaId) peer.progress=msg;
+                    break;
+                }
                 case 'WELCOME':
+                    durableState=msg.durableState===1;
+                    lastProgress='';
                     if (msg.protocolVersion !== 1) {
                         elements.hostBtn.disabled = elements.guestBtn.disabled = true;
                         document.getElementById('roomError').textContent =
@@ -256,6 +283,11 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
                     if (msg.roomId === myRoomId) inviteDialog.receive(msg);
                     break;
                 case 'PROTOCOL_ERROR':
+                    if (awaitingCommit.has(msg.messageId) || msg.code==='PERSISTENCE_FAILED') {
+                        clearTimeout(awaitingCommit.get(msg.messageId));
+                        awaitingCommit.delete(msg.messageId);
+                        addChatMessage('System','State was not saved: '+msg.code);
+                    }
                     document.getElementById('roomError').textContent = roomErrorMessage(msg.code);
                     if (['UNKNOWN_ROOM', 'INVALID_RESUME', 'ROOM_FULL'].includes(msg.code) && membership) {
                         sessionStorage.setItem('admissionError', msg.code);
@@ -301,6 +333,16 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         }
     });
     socket.connect();
+
+    // This is a diagnostic only. Never use reported counts as piece ownership.
+    setInterval(()=>{
+        if (!durableState || !fileMetadata || !hostId || socket.readyState!==WebSocket.OPEN) return;
+        const bufferedMs=Math.min(86400000,Math.round(bufferedSeconds()*1000));
+        const key=[fileMetadata.mediaId,chunkStore.size,bufferedMs].join('/');
+        if (lastProgress===key) return;
+        if (socket.send({type:'PEER_PROGRESS',version:1,roomId:myRoomId,mediaId:fileMetadata.mediaId,
+            sequence:++progressSequence,chunks:chunkStore.size,bufferedMs})) lastProgress=key;
+    },100);
 
     function runNtpSync() {
         if (socket.readyState === WebSocket.OPEN) socket.send(clock.ping(localEpoch()));
@@ -761,6 +803,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
                     if (!result || !current() || media !== fileMetadata) return;
                     const {index, buffer} = result;
                     if (!buffer) {
+                        if (durableState) durable({type:'CHUNK_INTEGRITY',mediaId:media.mediaId,index});
                         retry(peer, index);
                         scheduleSwarmTick();
                         return;
@@ -1105,9 +1148,11 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
                 }
                 return;
             }
-            if (controller.signal.aborted || !isHost ||
-                !socket.send({type:'MEDIA_ACTIVE', version:1, roomId:myRoomId})) return;
             const {meta, hashes} = prepared;
+            const digest=await sha256(new TextEncoder().encode(hashes.join('')));
+            if (controller.signal.aborted || !isHost ||
+                !durable(durableState ? {type:'MEDIA_ACTIVE',mediaId:meta.mediaId,digest,hostEpoch,
+                    sequence:++sequence} : {type:'MEDIA_ACTIVE'})) return;
             const {totalChunks} = meta;
             resetTransfer(meta, hashes, file);
             for (let i = 0; i < totalChunks; i++) chunkStore.addOwned(i);
@@ -1172,6 +1217,11 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
                 console.warn('Playback channel unavailable', error);
                 if (action) channel.close();
             }
+        }
+        // The reliable P2P action has already been sent. Journal only scalar state.
+        if (action && durableState) {
+            const {mediaId,position,state,rate}=JSON.parse(packet);
+            durable({type:'PLAY_CONTROL',mediaId,position,state,rate,action,hostEpoch,sequence});
         }
     }
 
@@ -1441,7 +1491,8 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
             const chunksHeld = peer.hasChunks.size;
 
             tr.innerHTML = `
-                <td style="font-family: monospace;">${escapeHtml(peer.displayName)} (${peer.role})</td>
+                <td style="font-family: monospace;">${escapeHtml(peer.displayName)} (${peer.role})${peer.progress && peer.progress.mediaId===fileMetadata?.mediaId ?
+                    ' - '+(peer.progress.value.bufferedMs/1000).toFixed(1)+' s buffered' : ''}</td>
                 <td><span class="badge ${peer.connectionType.includes('Direct') ? 'badge-direct' : 'badge-relay'}">${peer.connectionType}</span></td>
                 <td>${chunksHeld}/${totalChunksExpected || '?'}</td>
                 <td>${sentMb} / ${recvMb}</td>
@@ -1547,12 +1598,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         if (!text) return;
 
         if (socket.readyState === WebSocket.OPEN) {
-            socket.send(JSON.stringify({
-                type: 'ROOM_CHAT',
-                version: 1, roomId: myRoomId,
-                text
-            }));
-            elements.chatInput.value = '';
+            if (durable({type:'ROOM_CHAT',text})) elements.chatInput.value = '';
         }
     }
 

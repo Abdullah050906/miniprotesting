@@ -1,3 +1,4 @@
+process.env.WATCH_DB=':memory:';
 ﻿const test = require('node:test');
 const assert = require('node:assert/strict');
 const { once } = require('node:events');
