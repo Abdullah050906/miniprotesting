@@ -16,7 +16,7 @@ export function selectedRoute(stats) {
 export function deliveryStats() {
     return {requests:0,completed:0,meanMs:0,recentMs:0,useful:0,failureEWMA:0,goodput:0,jitter:0,since:null,bytes:0,last:null,firstMs:0,verifyMs:0,
         retries:0,timeouts:0,refusals:0,sendFailures:0,queueMs:0,peakQueue:0,peakBuffered:0,
-        sent:{unknown:0,direct:0,relay:0},received:{unknown:0,direct:0,relay:0}};
+        sent:{unknown:0,direct:0,relay:0,fallback:0},received:{unknown:0,direct:0,relay:0,fallback:0}};
 }
 
 // Sample only verified bytes. Accumulate several completions so an SCTP burst

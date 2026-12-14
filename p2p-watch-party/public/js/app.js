@@ -16,6 +16,7 @@ import {bufferPlan,recoveryAction} from './playback-buffer.js';
 import {playerStream, checkMp4, movieIndex, initializationGap} from './player-stream.js';
 import { ChunkStore, HOT_PIECES } from './chunk-store.js';
 import { createInviteDialog } from './room-invite.js';
+import { relayOffer, connectRelay } from './media-relay.js';
 import { SignalingClient } from './signaling-client.js';
 import { createIceServersConfig, createPeerRecord, isPeerHealthy } from './peer-manager.js';
 import { ChunkScheduler } from './chunk-scheduler.js';
@@ -265,7 +266,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
     }
     // Keep only an unconfirmed invite join across a failed connection. Never
     // replay CREATE_ROOM, chat or playback actions on a replacement socket.
-    let pendingGuest = null, admitting = false, roomJoined = false;
+    let pendingGuest = null, admitting = false, roomJoined = false, relayEnabled = false;
     const roomError = document.getElementById('roomError');
     const retryRoom = document.getElementById('retryRoomBtn');
     const retryLobby = document.getElementById('retryLobbyBtn');
@@ -305,7 +306,8 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         },
         onReplaced: () => returnToLobby('SESSION_REPLACED'),
         onClose: (backoffMs) => {
-            roomJoined = admitting = false;
+            roomJoined = admitting = relayEnabled = false;
+            for (const peer of swarmPeers.values()) peer.relayLink?.close();
             inviteDialog.disconnected();
             elements.copyRoomBtn.disabled = true;
             if (leavingRoom) return location.replace(location.pathname);
@@ -331,6 +333,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
                     break;
                 }
                 case 'WELCOME':
+                    relayEnabled = msg.mediaRelay === true && window.isSecureContext;
                     durableState=msg.durableState===1;
                     lastProgress='';
                     if (msg.protocolVersion !== 1) {
@@ -428,6 +431,10 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
                     }
                     break;
 
+                case 'RELAY_READY':
+                    acceptRelay(msg);
+                    break;
+
                 case 'SIGNAL':
                     enqueueSignal(msg.from, msg.payload);
                     break;
@@ -492,12 +499,9 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
             if (peer.id === myId) continue;
 
             let peerRecord = swarmPeers.get(peer.id);
-            if (!peerRecord || peerRecord.pc.signalingState === 'closed' || peerRecord.pc.connectionState === 'failed') {
-                if (peerRecord) {
-                    clearTimeout(peerRecord.negotiationTimer);
-                    peerRecord.disposeBulk?.();
-                    try { peerRecord.pc.close(); } catch (e) {}
-                }
+            // Roster refreshes must not replace a recovering link or reset
+            // its retry budget. Transport failures have their own timers.
+            if (!peerRecord) {
                 // To avoid glare, tie-breaker: the peer with smaller ID initiates
                 const isInitiator = myId < peer.id;
                 peerRecord = createPeerConnection(peer.id, peer.role, peer.displayName, isInitiator);
@@ -518,6 +522,63 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         updatePeerDiagnosticsTable();
     }
 
+    // Both endpoints must independently fail to get a working WebRTC
+    // connection. Keep ICE running while negotiating the optional relay.
+    async function requestRelay(peer) {
+        if (!roomJoined || !relayEnabled || peer.ready || peer.requestedRelay || !peer.pc) return;
+        peer.requestedRelay = true;
+        clearTimeout(peer.negotiationTimer);
+        peer.connectionType = 'Connecting encrypted relay';
+        updatePeerDiagnosticsTable();
+        peer.negotiationTimer = setTimeout(() => {
+            if (swarmPeers.get(peer.peerId)!==peer || peer.ready) return;
+            peer.relayLink?.close();
+            rebuildPeerConnection(peer.peerId);
+        }, 14000);
+        try {
+            const offer = await relayOffer();
+            if (!roomJoined || swarmPeers.get(peer.peerId)!==peer || peer.ready) return;
+            peer.offer = offer;
+            socket.send({type:'RELAY_REQUEST',version:1,roomId:myRoomId,target:peer.peerId,publicKey:offer.publicKey});
+        } catch (error) {
+            console.warn('Relay negotiation unavailable',error.name);
+            if (swarmPeers.get(peer.peerId)===peer && !peer.ready) rebuildPeerConnection(peer.peerId);
+        }
+    }
+
+    function acceptRelay(msg) {
+        const old = swarmPeers.get(msg.peerId);
+        if (!roomJoined || !relayEnabled || msg.roomId!==myRoomId || !old?.offer ||
+            old.offer.publicKey!==msg.own || old.ready || old.relayLink) return;
+        const id = old.peerId;
+        const link = connectRelay(old.offer,msg,myId,({bulk,control,sync})=>{
+            if (!roomJoined || swarmPeers.get(id)!==old || old.ready) return link.close();
+            const peer = createPeerRecord(id,old.role,old.displayName);
+            Object.assign(peer, {relayLink:link,route:'fallback',connectionType:'Encrypted relay (WSS)',
+                bytesSent:old.bytesSent,bytesReceived:old.bytesReceived,chunksSeeded:old.chunksSeeded,
+                delivery:old.delivery,rebuilds:old.rebuilds});
+            swarmPeers.set(id,peer);
+            clearTimeout(old.negotiationTimer);
+            clearTimeout(old.disconnectTimer);
+            clearTimeout(old.reconnectTimer);
+            old.disposeBulk?.();
+            old.pc.close();
+            setupSyncChannel(peer,sync);
+            setupControl(peer,control);
+            setupBulkChannel(peer,bulk);
+            peer.negotiationTimer = setTimeout(()=>{if (!peer.ready) link.close()},8000);
+            updatePeerDiagnosticsTable();
+        },()=>{
+            const peer = swarmPeers.get(id);
+            if (peer?.relayLink===link && !peer.ready) {
+                peer.relayFailed = true;
+                schedulePeerReconnect(id);
+            }
+        });
+        old.relayLink = link;
+        old.offer = null;
+    }
+
     function createPeerConnection(peerId, role, displayName, isInitiator) {
         const pc = new RTCPeerConnection(CONFIG.ICE_SERVERS);
         const peerRecord = createPeerRecord(peerId, role, displayName);
@@ -528,9 +589,10 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         swarmPeers.set(peerId, peerRecord);
         peerRecord.negotiationTimer = setTimeout(() => {
             if (swarmPeers.get(peerId) !== peerRecord || peerRecord.ready) return;
+            if (relayEnabled) return requestRelay(peerRecord);
             peerRecord.bulkChannel?.close();
             schedulePeerReconnect(peerId);
-        }, 12000);
+        }, relayEnabled ? 6000 : 12000);
 
         // Trickle ICE Candidates
         pc.onicecandidate = (event) => {
@@ -637,8 +699,12 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
             peerRecord.reconnectTimer = null;
             const current = swarmPeers.get(peerId);
             if (!roomJoined || current !== peerRecord) return;
-            const isHealthy = current.ready && isPeerHealthy(current) && current.control?.readyState === 'open';
-            if (isHealthy) return;
+            if (current.ready && (current.route==='fallback' || isPeerHealthy(current)) &&
+                current.control?.readyState==='open') return;
+            if (relayEnabled && current.pc && !current.ready && !current.wasConnected) {
+                if (!current.requestedRelay) return requestRelay(current);
+                if (!current.relayLink || !current.relayFailed) return;
+            }
             rebuildPeerConnection(peerId);
         }, 2000);
     }
@@ -647,7 +713,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         const oldRecord = swarmPeers.get(peerId);
         if (!roomJoined || !oldRecord) return;
         if ((oldRecord.rebuilds || 0) >= 3) {
-            oldRecord.connectionType = oldRecord.relaySeen
+            oldRecord.connectionType = relayEnabled ? 'Media and fallback unavailable. Rejoin to retry.' : oldRecord.relaySeen
                 ? 'Media link failed. Rejoin to retry.'
                 : 'No media route or TURN relay. Try another network and rejoin.';
             updatePeerDiagnosticsTable();
@@ -660,12 +726,13 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         }
         clearTimeout(oldRecord.negotiationTimer);
         oldRecord.disposeBulk?.();
+        oldRecord.relayLink?.close();
         if (oldRecord.disconnectTimer) clearTimeout(oldRecord.disconnectTimer);
         if (oldRecord.reconnectTimer) clearTimeout(oldRecord.reconnectTimer);
         try {
             if (oldRecord.syncChannel) oldRecord.syncChannel.close();
             if (oldRecord.bulkChannel) oldRecord.bulkChannel.close();
-            oldRecord.pc.close();
+            oldRecord.pc?.close();
         } catch (e) {}
 
         const isInitiator = myId < peerId;
@@ -698,7 +765,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
 
     async function handleSignal(fromPeerId, payload) {
         const peerRecord = swarmPeers.get(fromPeerId);
-        if (!peerRecord) return;
+        if (!peerRecord?.pc) return;
 
         if (payload.reconnect) {
             if (myId < fromPeerId) {
@@ -763,13 +830,14 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         }
 
         peerRecord.disposeBulk?.();
+        peerRecord.relayLink?.close();
         clearTimeout(peerRecord.negotiationTimer);
         clearTimeout(peerRecord.reconnectTimer);
         clearTimeout(peerRecord.disconnectTimer);
         try {
             if (peerRecord.syncChannel) peerRecord.syncChannel.close();
             if (peerRecord.bulkChannel) peerRecord.bulkChannel.close();
-            peerRecord.pc.close();
+            peerRecord.pc?.close();
         } catch (e) {}
 
         swarmPeers.delete(peerId);
@@ -780,6 +848,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
     // Inspect WebRTC Stats to determine Direct (Host/Server Reflexive) vs Relayed (TURN)
     async function detectConnectionType(peer) {
         try {
+            if (!peer.pc) return;
             const info=selectedRoute(await peer.pc.getStats());
             if (swarmPeers.get(peer.peerId)!==peer) return;
             peer.route=info.route;
@@ -924,7 +993,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         channel.onerror = fail;
         function open() {
             if (!current() || peer.queue) return;
-            peer.queue = new BulkQueue(channel, Math.min(16384, peer.pc.sctp?.maxMessageSize || Infinity), fail);
+            peer.queue = new BulkQueue(channel, Math.min(16384, peer.pc?.sctp?.maxMessageSize || Infinity), fail);
             channel.addEventListener('bufferedamountlow',()=>publishPages(peer));
             channel.addEventListener('bufferedamountlow', pumpUploads);
             if (peer.queue.limit < 16384 || !peer.queue.send({type:'BULK_HELLO', version:1, feedback:true,
@@ -984,6 +1053,13 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
                     clearTimeout(peer.negotiationTimer);
                     peer.feedback=msg.feedback===true;
                     peer.ready = true;
+                    if (peer.pc) {
+                        peer.wasConnected = true;
+                        peer.offer = null;
+                        peer.relayLink?.close();
+                        peer.relayLink = null;
+                        peer.requestedRelay = false;
+                    }
                     peer.rebuilds = 0;
                     announce(peer);
                     updatePeerDiagnosticsTable();
@@ -1808,7 +1884,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
             tr.innerHTML = `
                 <td style="font-family: monospace;">${escapeHtml(peer.displayName)} (${peer.role})${peer.progress && peer.progress.mediaId===fileMetadata?.mediaId ?
                     ' - '+(peer.progress.value.bufferedMs/1000).toFixed(1)+' s buffered' : ''}</td>
-                <td><span class="badge ${peer.connectionType.includes('Direct') ? 'badge-direct' : 'badge-relay'}">${roomJoined ? peer.connectionType : 'Waiting for room server'}</span></td>
+                <td><span class="badge ${peer.route==='direct' ? 'badge-direct' : 'badge-relay'}">${roomJoined ? peer.connectionType : 'Waiting for room server'}</span></td>
                 <td>${chunksHeld}/${totalChunksExpected || '?'}</td>
                 <td>${sentMb} / ${recvMb}</td>
                 <td>${peer.chunksSeeded}</td>

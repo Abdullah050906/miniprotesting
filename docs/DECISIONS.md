@@ -105,3 +105,14 @@ On startup recover unexpired rooms as disconnected metadata, fence old authority
 Schema v1 uses a unique open name per random room generation. Each room mutation compares the database revision as well as membership version. Event ordinals order committed records. Diagnostics upsert only on higher sequence. The metadata repository stores concurrent vector maxima and chooses the highest logical stamp, breaking ties by lexically greatest author ID. This is an internal API. No live multi-author field or arbitrary vector mutation is exposed to browsers.
 
 Active snapshots have a 24-hour lease refreshed before the final 12 hours. Disconnected peers have 15 seconds to resume, including after recovery of an active snapshot. A room with only disconnected members expires with the last proof. Closed generations retain events for 24 hours, with minute-based cleanup. Startup removes expired generations, including abandoned rooms, and cascades to dependent rows. A clean departure already fences the host. Recovery increments the host epoch only if a host is still recorded.
+
+## 2026-12-14 - Optional encrypted media relay
+
+The user approved an additional, independent WebSocket relay behind its own Cloudflare tunnel after confirmed guest admission with no usable ICE media path. WebRTC is primary. This decision permits the additional transport for failed links only. The room signaling service still carries no media. There is no file upload, disk cache or media HTTP endpoint on the relay.
+
+Plan and trust boundary
+
+1. Require reciprocal requests from current members of the same room. Bind short-lived, single-use lane tickets to an unpredictable pair. Keep the shared signing secret in the two processes and never persist tickets or key material in room history.
+2. Exchange ephemeral P-256 public keys through authenticated room signaling. Protect each ordered browser-to-browser record with AES-GCM and bind it to the pair, participants, direction, lane and sequence. Signaling remains trusted for peer identity, as with SDP. A passive relay can observe traffic volume and timing.
+3. Use separate bulk and timing sockets with bounded queues. Preserve the existing chunk size, hashes, media identity, host authority and playback checks. Close failed or superseded pairs and expose the actual route.
+4. Test real browsers with ICE deliberately denied, a separate relay process, unauthorized clients, channel failure, integrity, playback and normal direct operation. Measure the public route separately from loopback. Temporary tunnels require the serving PC to stay online.

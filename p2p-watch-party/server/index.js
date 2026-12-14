@@ -19,7 +19,12 @@ flush.unref();
 
 app.use(express.static(path.join(__dirname, '..', 'public')));
 
-wss.on('connection', createSignalingHandler(roomManager));
+const {relayBroker}=require('./relay-tickets');
+let relay=relayBroker(process.env.WATCH_RELAY_URL,process.env.WATCH_RELAY_SECRET);
+function configureRelay(url,secret) {
+    relay=relayBroker(url,secret);
+}
+wss.on('connection', ws=>createSignalingHandler(roomManager,relay)(ws));
 
 const maintenance=setInterval(()=>{
     try {
@@ -84,6 +89,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+    configureRelay,
     shutdown,
     app,
     server,

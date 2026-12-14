@@ -6,7 +6,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {once} = require('node:events');
 const {setTimeout:delay} = require('node:timers/promises');
-const {server,wss,database} = require(process.env.TEST_SERVER_PATH || '../server/index');
+let relayChild;
+const {server,wss,database,configureRelay} = require(process.env.TEST_SERVER_PATH || '../server/index');
 const browsers = [];
 async function chrome() {
     const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'bulk-test-'));
@@ -41,10 +42,18 @@ async function chrome() {
 async function main() {
     server.listen(0,'127.0.0.1');
     await once(server,'listening');
-    const target = process.argv.includes('--join') ? process.env.JOIN_ORIGIN :
+    const fallback = process.argv.includes('--fallback');
+    const target = (fallback || process.argv.includes('--join')) ? process.env.JOIN_ORIGIN :
         process.argv.includes('--progressive') && process.env.PLAYBACK_ORIGIN;
-    const args = [target || 'http://127.0.0.1:'+server.address().port, await chrome(), await chrome()];
-    const suite=['join','overflow','network','recovery','performance','soak','startup','progressive','sync','large','eight','swarm'].find(s=>process.argv.includes('--'+s));
+    const origin=target || 'http://127.0.0.1:'+server.address().port;
+    if (fallback && !target) {
+        const {launchRelay}=require('../server/launch-relay');
+        const relay=await launchRelay(origin);
+        relayChild=relay.child;
+        configureRelay('ws://127.0.0.1:'+relay.port,relay.secret);
+    }
+    const args = [origin, await chrome(), await chrome()];
+    const suite=['fallback','join','overflow','network','recovery','performance','soak','startup','progressive','sync','large','eight','swarm'].find(s=>process.argv.includes('--'+s));
     if (suite==='performance') args.push(process.env.TEST_MB||'100',...browsers.map(b=>b.proc.pid));
     if (suite==='overflow') args.push(await chrome());
     if (suite==='swarm') args.push(await chrome(),await chrome());
@@ -86,6 +95,7 @@ main().catch(e=>{console.error(e);process.exitCode=1}).finally(async()=>{
             process.exitCode=1;
         }
     }
+    if (relayChild?.connected) relayChild.disconnect();
     wss.close(()=>fs.rmSync(dbDir,{recursive:true,force:true}));
     server.close();
 });

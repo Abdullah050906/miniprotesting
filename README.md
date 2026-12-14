@@ -129,9 +129,9 @@ The server will start at: `http://localhost:3000`
 
 Use localhost or loopback only when both browsers run on the server machine. On other devices, including the same Wi-Fi, open the app through **HTTPS with a trusted certificate** and secure WebSocket forwarding. A plain HTTP LAN address cannot register the player service worker. Localhost on a phone points to the phone itself.
 
-1. Start the server. For a temporary public demo with Cloudflare Tunnel installed, run `cloudflared tunnel --url http://localhost:3000`. Anyone with the public address can open the app. Stop the tunnel after use.
+1. For the optional public demo, install cloudflared on PATH and run `npm run start:public` from p2p-watch-party. Wait for both HTTPS checks, which can take several minutes. Open the printed **Room URL**. Each start creates new temporary addresses. Anyone with the room server address can create a room. Keep the PC awake and stop the demo with Ctrl+C when finished.
 2. Open the HTTPS URL on the host, create a room and use **Share Room**. Guests must open the full HTTPS invitation, including its fragment. Refresh existing tabs after updating the worker.
-3. Select a compatible MP4 (up to 1 GiB). The host hashes the file first. Guests can begin after receiving a playable verified prefix. Select **Enable synchronized playback** if prompted. If playback stalls, check that a source is online and select **Retry playback**. A tunnel carries signaling, not peer media.
+3. Select a compatible MP4 (up to 1 GiB). The host hashes the file first. Guests can begin after receiving a playable verified prefix. Select **Enable synchronized playback** if prompted. If playback stalls, check that a source is online and select **Retry playback**. The room tunnel carries signaling. A separate tunnel can carry encrypted peer media if a direct path fails.
 
 The verified Chrome fixtures use H.264 video at 640x360 and 24 fps with one-second keyframe spacing. They include 2- and 48-second fast-start MP4s with stereo AAC, a 48-second MP4 with its movie index at the end and a 48-second silent MP4. Other ordinary MP4s are checked by the host browser and require compatible decoders on each guest. For broad compatibility use H.264 with optional AAC audio. WebM and fragmented MP4 are outside this playback profile. BIN remains a separate transfer-only option.
 
@@ -144,9 +144,9 @@ The percentage counts all verified chunks. The buffered-seconds display estimate
 For a large test, generate fixtures with `node tests/mp4_fixtures.cjs --large`, set MP4_FIXTURES to the printed directory and run `node tests/run_binary.cjs --large`. This uses one host and four local guests with injected request delays. It needs enough RAM for four in-memory copies plus Chrome and media buffers.
 
 ### Scenario B: Across Different Networks (NAT / Firewalls / Cellular)
-1. The application includes public Google and Twilio STUN servers (`stun:stun.l.google.com:19302`) and OpenRelay TURN fallback (`turn:openrelay.metered.ca:80`).
-2. When peers are behind symmetric NATs or restrictive cellular firewalls, the application automatically falls back to TURN relay.
-3. The live diagnostics table in the UI will display `Direct P2P (srflx/host)` for direct peer links or `TURN Relay` for relayed links.
+1. Host and guests must use the same new Room URL and invite. The default `npm start` uses WebRTC with public STUN. The retired public TURN configuration was removed. A single website tunnel alone cannot relay peer traffic.
+2. In public demo mode, both members of a failed peer link can request the encrypted fallback after six seconds or earlier ICE failure. The extra process forwards encrypted packets through its own tunnel and uses the serving PC's upload and download bandwidth. Both browsers must support Web Crypto and both HTTPS origins must be reachable. The relay cannot guarantee enough bandwidth for a given video.
+3. Diagnostics distinguish `Direct P2P`, `TURN Relay` if a TURN service is supplied, and `Encrypted relay (WSS)`. The media process sees encrypted traffic, timing and volume. Room signaling authenticates peer public keys, so use a trusted app host. Temporary public mode defaults to a separate `data/public.sqlite` room database. Do not run two server instances on the same live database.
 
 ---
 

@@ -13,6 +13,7 @@ const fields = {
     PLAY_CONTROL: ['roomId','mediaId','hostEpoch','sequence','action','position','state','rate'],
     PEER_PROGRESS: ['roomId','mediaId','sequence','chunks','bufferedMs'],
     CHUNK_INTEGRITY: ['roomId','mediaId','index'],
+    RELAY_REQUEST: ['roomId','target','publicKey'],
     SIGNAL: ['roomId', 'target', 'payload'], ROOM_CHAT: ['roomId', 'text', 'sender'],
     NTP_PING: ['t1', 't0']
 };
@@ -82,10 +83,12 @@ function validate(data) {
     }
     if (data.type === 'ROOM_CHAT' && (!string(data.text, 2000) || !data.text.trim() ||
         data.sender !== undefined && !string(data.sender, 80))) return 'INVALID_CHAT';
+    if (data.type==='RELAY_REQUEST' && (data.version!==1 || !id(data.target) ||
+        typeof data.publicKey!=='string' || !/^[A-Za-z0-9+/]{87}=$/.test(data.publicKey))) return 'INVALID_RELAY';
     if (data.type === 'SIGNAL' && (!id(data.target) || !validSignal(data.payload))) return 'INVALID_SIGNAL';
 }
 
-function createSignalingHandler(manager) {
+function createSignalingHandler(manager,relay=null) {
     return function handleConnection(ws) {
         ws.clientId = 'peer_' + randomUUID();
         ws.isAlive = true;
@@ -105,7 +108,7 @@ function createSignalingHandler(manager) {
         ws.probe();
         const send = data => ws.send(JSON.stringify(data));
         const error = code => send({ type: 'PROTOCOL_ERROR', code });
-        send({ type: 'WELCOME', clientId: ws.clientId, protocolVersion: 1, durableState:1, serverTime: Date.now() });
+        send({ type: 'WELCOME', clientId: ws.clientId, mediaRelay: !!relay, protocolVersion: 1, durableState:1, serverTime: Date.now() });
         let start = Date.now(), count = 0;
         function handle(raw,binary) {
             const receivedAt = Date.now();
@@ -130,6 +133,11 @@ function createSignalingHandler(manager) {
             if (data.roomId !== undefined && data.roomId.trim().toLowerCase() !== roomId) return error('ROOM_MISMATCH');
             const room = manager.rooms.get(roomId);
             switch (data.type) {
+            case 'RELAY_REQUEST': {
+                const denied=relay ? relay(room,ws,data.target,data.publicKey) : 'RELAY_UNAVAILABLE';
+                if (denied) error(denied);
+                break;
+            }
             case 'SIGNAL':
                 if (!manager.relaySignal(ws.clientId, data.target, data.payload)) error('TARGET_UNAVAILABLE');
                 break;

@@ -127,7 +127,7 @@ async function main() {
     console.log('Peer-only disconnect recovered in',Date.now()-restart,'ms');
     for (const p of [guest,host]) {
         await p.click('leaveRoomBtn');
-        await waitFor(() => p.read("!roomSetupModal.classList.contains('hidden')"));
+        await waitFor(() => p.read("document.getElementById('roomSetupModal')?.classList.contains('hidden')===false"));
     }
     assert.deepEqual(errors,[]);
 }
