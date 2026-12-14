@@ -38,19 +38,27 @@ async function main(){
  let next=0,unblocked=false,blockedAt,restored;
  while(Date.now()-start<(late?30000:54000)){
     const x=await g.read('sample()'),elapsed=Date.now()-start;
-    if(!late && !unblocked && x.ready<3 && x.frames>20 && x.pieces===32)blockedAt=x;
+    if(!late && !unblocked && !x.command && x.ready<3 && x.frames>20 && x.pieces===32)blockedAt=x;
     if(unblocked && !restored && x.frames>blockedAt.frames+5 && x.t>30 && !x.paused)restored=elapsed;
     if(elapsed>=next){
         console.log(JSON.stringify({elapsed,...x,first:x.first-start})); next+=late?1000:4000;
     }
     if(late&&x.frames>60&&!x.paused&&Math.abs(x.host-x.t)<0.3)break;
+    if(!late && process.env.TEST_FAILED_SEEK && !unblocked && elapsed>21000 && !x.command){
+        assert.equal(x.error,2);
+        assert.match(x.detail,/verified chunk 32/);
+        await g.read('m.command=true');
+        await h.read('localVideo.currentTime=32');
+    }
     if(!late && process.env.TEST_MANUAL && !unblocked && elapsed>20000 && !x.clicked){
         await g.read(`m.clicked=true;window.beforeRetry=localVideo.currentSrc;
             void 0`);
         await g.click('retryPlayback');
         assert.equal(await g.read('localVideo.currentSrc===beforeRetry'),true);
     }
-    if(!late&&!unblocked&&elapsed>30000){await g.read('hold=false');unblocked=true}
+    if(!late&&!unblocked&&elapsed>30000){
+        if(process.env.TEST_FAILED_SEEK) assert.ok(x.command && x.index>100,JSON.stringify(x));
+        await g.read('hold=false');unblocked=true}
     await delay(200);
  }
  const last=await g.read('sample()');

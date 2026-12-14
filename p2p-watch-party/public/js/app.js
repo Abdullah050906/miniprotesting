@@ -181,11 +181,11 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
     }
     setInterval(checkRecovery,1000);
 
-    function retryStream() {
+    function retryStream(newSeek=false) {
         if (!fileMetadata || isHost || !hostId) return;
         stalledAt=0;
         const failed=stream.failed();
-        if (failed!==null && !chunkStore.hasPayload(failed)) {
+        if (!newSeek && failed!==null && !chunkStore.hasPayload(failed)) {
             urgentChunkRequests.add(failed);
             scheduleSwarmTick();
             markStall();
@@ -193,7 +193,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         }
         recovering=true;
         recoveryFrame=null;
-        resumePosition=video.currentTime || resumePosition || lastPosition;
+        resumePosition=newSeek ? syncController.frame.position : (video.currentTime || resumePosition || lastPosition);
         syncController.resetFilter();
         // Keep the authenticated timeline and sequence high-water mark.
         handleFileMetadata(fileMetadata);
@@ -1332,6 +1332,14 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         if (peer.peerId !== hostId || !clock.samples.length) return;
         if (syncController.accept(msg,peer.peerId,getSynchronizedGlobalTime(),reliable)) {
             accepted++;
+            // Only a new authenticated seek supersedes the broken range.
+            // Let the browser map the new target to the MP4 sample offset.
+            if (reliable && msg.action==='seek' && video.error?.code===2 &&
+                stream.failed()!==null && reloads<2 && enablePlayback.classList.contains('hidden')) {
+                reloads++;
+                retryStream(true);
+                return;
+            }
             applyTimeline();
         } else {
             rejected++;

@@ -155,3 +155,5 @@ T04 through T07 and T13 now cover server clock exchange, authority, media-bound 
 2026-12-13 - T14 and T15 implemented for the single-process Node signaling service. SQLite WAL, schema v1, guarded revisions, server event journal, diagnostic coalescing, live restart and browser checks are covered in PROGRESS.md. No automatic media-source restoration, multi-server coordination or physical WAN validation.
 
 Guest playback recovery and verified initialization tested locally. Original device MIME diagnosis remains open. See USER_PLAYBACK_FAILURE_REPORT.md.
+
+Verified host seek after guest network failure in two Chrome processes. Physical guest diagnosis remains open.

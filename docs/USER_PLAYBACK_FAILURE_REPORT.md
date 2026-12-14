@@ -45,3 +45,11 @@ All 54 Node tests passed. Ten prepared-host joins reached canplay in 216 to 2385
 From p2p-watch-party run node --test tests/*.test.js and node tests/mp4_fixtures.cjs with FFmpeg on PATH. Set MP4_FIXTURES to the printed directory. Run node tests/run_binary.cjs separately with --binary, --startup, --sync, --swarm, --progressive and --recovery. Set TEST_LONG_STALL=1 for progressive and repeat recovery with TEST_MANUAL=1. Tests use temporary profiles and disposable signaling data.
 
 No device or WAN guarantee. A working service worker, secure context and browser decoder remain required. A probe covers the initial response only. Later ranges can still fail when a peer disappears. The browser must support requestVideoFrameCallback to confirm recovered motion. For the original incident collect browser version, sanitized event sequence and response headers without URL query strings, credentials or network addresses. No deployment was requested.
+
+## Follow-up on December 14
+
+A repeat of the delayed seek test failed once with a 36 s target and outstanding chunk 32. A repeat passed. A focused two-process Chrome test then isolated a separate reproducible ordering bug. Set TEST_FAILED_SEEK=1 and TEST_MANUAL=1 for --recovery with the 48 s fixture. Withhold chunks from 32 onward, click Retry at 20 s, seek the host to 32 s at 21 s and resume delivery at 30 s.
+
+Before the fix the guest accepted 207 timeline updates but stayed at 8.545 s with MediaError 2 and demand for chunk 32 while the host reached 40.915 s. The failure guard in public/js/app.js prevented the accepted seek from taking effect. A new reliable, validated host seek can now replace the broken source within the existing two-attempt budget. Ordinary retries still wait for the failed chunk. The browser maps the new time to its byte offset.
+
+After the fix tests/browser_recovery.cjs observed chunk 118 while delivery was still held. Frame recovery was confirmed at 31.993 s elapsed. At 32.196 s the guest had 96/178 chunks and 210 frames at 42.971 s against host 42.955 s. Both reached EOF with 318 guest frames. All 54 Node tests passed. The exact reported MIME message remains unconfirmed. The previous tunnel hostname did not resolve during this check. No deployment was made. Follow-up files comprise the two code paths above, this report, TASKS.md and PROGRESS.md.
