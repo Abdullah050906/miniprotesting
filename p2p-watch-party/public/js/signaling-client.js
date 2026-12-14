@@ -13,29 +13,66 @@ export class SignalingClient {
     }
 
     connect() {
-        this.socket = new WebSocket(this.url);
-        this.socket.onopen = () => {
-            this.reconnectAttempts = 0;
-            this.handlers.onOpen?.();
-        };
-        this.socket.onclose = () => {
-            if (this.stopped) return;
-            if (this.reconnectAttempts >= 5) return this.handlers.onClose?.(0);
-            const backoffMs = Math.min(4000, 400 * 2 ** this.reconnectAttempts) + Math.random() * 200;
-            this.reconnectAttempts++;
-            this.handlers.onClose?.(backoffMs);
+        if (this.stopped || this.socket) return this.socket;
+        clearTimeout(this.reconnectTimer);
+        const ws = this.socket = new WebSocket(this.url);
+        this.confirmedAt = null;
+        const disconnected = event => {
+            if (this.socket !== ws) return;
+            this.socket = null;
+            clearTimeout(this.deadline);
+            if (ws.readyState < WebSocket.CLOSING) ws.close();
+            // A replacement tab consumed our proof. Never race it for the seat.
+            if (event?.code === 1000 && event.reason === 'Membership resumed') {
+                this.close();
+                this.handlers.onReplaced?.();
+                return;
+            }
+            // An upgrade alone says nothing about room availability. Repeated
+            // short-lived opens must not reset the retry budget.
+            if (this.confirmedAt !== null && Date.now() - this.confirmedAt >= 5000)
+                this.reconnectAttempts = 0;
+            // Ten retries cover about 30 seconds even on immediate refusal,
+            // including outages longer than the server's 15-second resume lease.
+            if (this.reconnectAttempts >= 10) return this.handlers.onClose?.(0);
+            const backoffMs = Math.min(4000, 400 * 2 ** this.reconnectAttempts++) + Math.random() * 200;
             this.reconnectTimer = setTimeout(() => this.connect(), backoffMs);
+            this.handlers.onClose?.(backoffMs);
         };
-        this.socket.onmessage = event => {
+        this.expire = disconnected;
+        this.expectReply(); // Opening TCP or receiving WELCOME can both stall.
+        ws.onopen = () => {
+            if (this.socket === ws) this.handlers.onOpen?.();
+        };
+        ws.onclose = disconnected;
+        ws.onmessage = event => {
+            if (this.socket !== ws) return;
             let message;
             try {
                 message = JSON.parse(event.data);
-            } catch (error) {
+            } catch {
                 return;
             }
+            if (!message || typeof message.type !== 'string') return;
             this.handlers.onMessage?.(message);
         };
-        return this.socket;
+        return ws;
+    }
+
+    expectReply() {
+        clearTimeout(this.deadline);
+        this.deadline = setTimeout(this.expire, 8000);
+    }
+
+    confirmed() {
+        clearTimeout(this.deadline);
+        this.confirmedAt ??= Date.now();
+    }
+
+    retry() {
+        if (this.stopped || this.socket) return;
+        this.reconnectAttempts = 0;
+        this.connect();
     }
 
     send(message) {
@@ -62,7 +99,10 @@ export class SignalingClient {
 
     close() {
         this.stopped = true;
-        if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-        this.socket?.close();
+        clearTimeout(this.reconnectTimer);
+        clearTimeout(this.deadline);
+        const ws = this.socket;
+        this.socket = null;
+        ws?.close();
     }
 }

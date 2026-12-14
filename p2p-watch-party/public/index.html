@@ -498,6 +498,7 @@
             <div class="meta-pill"><span id="roomDisplay">Room: Not Connected</span></div>
             <div class="meta-pill">NTP Offset: <span id="clockOffsetDisplay">--</span></div>
             <div class="meta-pill">RTT: <span id="rttDisplay">--</span></div>
+            <button class="hidden" id="retryRoomBtn">Retry connection</button>
             <button disabled id="leaveRoomBtn">Leave room</button>
             <button disabled id="copyRoomBtn" class="btn-secondary" style="padding: 4px 10px; font-size: 0.75rem;">📋 Share Room</button>
 
@@ -647,6 +648,7 @@
     <div id="roomSetupModal" class="modal-overlay">
         <div class="modal-content">
             <div class="modal-title">Join P2P Watch Party Room</div>
+            <p>Guests need the full link from the host's Share Room button.</p>
             <div class="input-group">
                 <label for="roomIdInput">Room Identifier</label>
                 <input type="text" id="roomIdInput" maxlength="64" placeholder="Name your room or leave blank to generate an ID">
@@ -656,6 +658,7 @@
                 <input type="text" id="displayNameInput" placeholder="e.g. Alice">
             </div>
             <p role="status" id="roomError">Connecting to room server...</p>
+            <button class="hidden" id="retryLobbyBtn">Retry connection</button>
             <div class="modal-actions">
                 <button disabled id="hostBtn">Host Room</button>
                 <button disabled id="guestBtn" class="btn-secondary">Join as Guest</button>

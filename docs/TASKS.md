@@ -159,3 +159,5 @@ Guest playback recovery and verified initialization tested locally. Original dev
 Verified host seek after guest network failure in two Chrome processes. Physical guest diagnosis remains open.
 
 2026-12-14 - Large-video delivery on large-video-delivery has partial acceptance. Indexed scheduling, verified cold seeding, demand recovery and real-browser comparisons are covered in [LARGE_VIDEO_PERFORMANCE_RESULTS.md](LARGE_VIDEO_PERFORMANCE_RESULTS.md). Open items include slower full transfers, storage-limited sessions, a full EOF repeat after grouped I/O, physical WAN tests and the original device's MIME error.
+
+2026-12-14 - Guest admission and FR-17 reconnect regression fixed on large-video-delivery. Tested a lost join, expired resume with valid invite, no duplicate members, chat, media recovery and peer-only disconnect in separate Chrome processes through Cloudflare. See PROGRESS.md. A functioning public TURN allocation and a physical cross-network session remain unverified.

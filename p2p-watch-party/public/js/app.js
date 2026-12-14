@@ -40,8 +40,19 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
     let hostId = null;
     let membership = null;
     let leavingRoom = false;
-    try { membership = JSON.parse(sessionStorage.getItem('roomMembership')); }
-    catch { sessionStorage.removeItem('roomMembership'); }
+    // A blocked tab store should only disable reload recovery, never admission.
+    function tabState(key, value) {
+        try {
+            if (value === undefined) return sessionStorage.getItem(key);
+            if (value === null) sessionStorage.removeItem(key);
+            else sessionStorage.setItem(key, value);
+        } catch (error) {
+            console.warn('Tab storage unavailable. Reload recovery is limited.', error.name);
+            return null;
+        }
+    }
+    try { membership = JSON.parse(tabState('roomMembership')); }
+    catch { forgetMembership(); }
     const params = new URLSearchParams(location.search);
     if (params.has('room') && params.get('room').trim().toLowerCase() !== membership?.roomId) membership = null;
     let hostEpoch = 0;
@@ -62,7 +73,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
     }
     function forgetMembership() {
         membership = null;
-        sessionStorage.removeItem('roomMembership');
+        tabState('roomMembership', null);
     }
     let localDisplayName = '';
 
@@ -239,7 +250,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
     let durableState=false, progressSequence=0, lastProgress='';
     const awaitingCommit=new Map();
     function durable(message) {
-        if (!socket.send({...message,version:1,roomId:myRoomId})) {
+        if (!roomJoined || !socket.send({...message,version:1,roomId:myRoomId})) {
             addChatMessage('System','Disconnected. '+message.type+' could not be saved.');
             return false;
         }
@@ -252,6 +263,35 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         }
         return true;
     }
+    // Keep only an unconfirmed invite join across a failed connection. Never
+    // replay CREATE_ROOM, chat or playback actions on a replacement socket.
+    let pendingGuest = null, admitting = false, roomJoined = false;
+    const roomError = document.getElementById('roomError');
+    const retryRoom = document.getElementById('retryRoomBtn');
+    const retryLobby = document.getElementById('retryLobbyBtn');
+
+    function inviteFor(roomId) {
+        const target = new URLSearchParams(location.search).get('room');
+        if (!target || target.trim().toLowerCase() !== roomId?.toLowerCase()) return;
+        return new URLSearchParams(location.hash.slice(1)).get('invite') || undefined;
+    }
+
+    function admit(details, creating = false) {
+        admitting = true;
+        elements.hostBtn.disabled = elements.guestBtn.disabled = true;
+        roomError.textContent = creating ? 'Creating room...' : 'Joining room...';
+        if (myRoomId) elements.roomDisplay.textContent = 'Rejoining room...';
+        if (socket.send({type: creating ? 'CREATE_ROOM' : 'JOIN_ROOM', version: 1, ...details}))
+            socket.expectReply();
+    }
+
+    function returnToLobby(code) {
+        forgetMembership();
+        tabState('admissionError', code);
+        // Drop all media, chat and authority from the previous membership.
+        location.reload();
+    }
+
     let ntpIntervalId = null;
     const socket = new SignalingClient(`${wsProtocol}${window.location.host}`, {
         onOpen: () => {
@@ -263,17 +303,21 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
                 ntpIntervalId = setInterval(runNtpSync, CONFIG.NTP_INTERVAL_MS);
             }
         },
+        onReplaced: () => returnToLobby('SESSION_REPLACED'),
         onClose: (backoffMs) => {
+            roomJoined = admitting = false;
             inviteDialog.disconnected();
             elements.copyRoomBtn.disabled = true;
             if (leavingRoom) return location.replace(location.pathname);
             elements.hostBtn.disabled = elements.guestBtn.disabled = true;
-            document.getElementById('roomError').textContent = backoffMs
-                ? 'Waiting for the room server to reconnect...'
-                : 'Room server unavailable. Reload to try again.';
+            roomError.textContent = backoffMs
+                ? 'Reconnecting to the room server...'
+                : 'Room server unavailable. Check your network and retry, or ask for a fresh link.';
+            retryLobby.classList.toggle('hidden', !!backoffMs || !!myRoomId);
+            retryRoom.classList.toggle('hidden', !!backoffMs || !myRoomId);
             authority(null);
-            elements.roomDisplay.textContent = backoffMs ? 'Reconnecting...' : 'Disconnected. Reload to rejoin.';
-            console.warn(`[Signaling] Disconnected. Reconnecting in ${backoffMs}ms...`);
+            elements.roomDisplay.textContent = backoffMs ? 'Reconnecting to room server...' : 'Room server disconnected';
+            updatePeerDiagnosticsTable();
         },
         onMessage: async (msg) => {
             switch (msg.type) {
@@ -290,21 +334,28 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
                     durableState=msg.durableState===1;
                     lastProgress='';
                     if (msg.protocolVersion !== 1) {
+                        socket.close();
                         elements.hostBtn.disabled = elements.guestBtn.disabled = true;
                         document.getElementById('roomError').textContent =
                             'This room server is incompatible. Restart the project server with npm start, then reload this page.';
                         return;
                     }
-                    elements.hostBtn.disabled = elements.guestBtn.disabled = false;
-                    document.getElementById('roomError').textContent =
-                        roomErrorMessage(sessionStorage.getItem('admissionError') || '');
-                    sessionStorage.removeItem('admissionError');
+                    retryLobby.classList.add('hidden');
+                    retryRoom.classList.add('hidden');
                     if (myId && myId !== msg.clientId) {
                         for (const peerId of swarmPeers.keys()) handlePeerDeparture(peerId);
                     }
                     myId = msg.clientId;
                     if (elements.myIdDisplay) elements.myIdDisplay.innerText = myId;
-                    if (membership) socket.send({ type: 'JOIN_ROOM', version: 1, ...membership });
+                    if (membership || pendingGuest) {
+                        admit(membership || pendingGuest);
+                    } else {
+                        socket.confirmed();
+                        elements.roomDisplay.textContent = 'Room: Not Connected';
+                        elements.hostBtn.disabled = elements.guestBtn.disabled = false;
+                        roomError.textContent = roomErrorMessage(tabState('admissionError') || '');
+                        tabState('admissionError', null);
+                    }
                     break;
 
                 case 'NTP_PONG':
@@ -312,10 +363,15 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
                     break;
 
                 case 'JOINED_ROOM':
+                    socket.confirmed();
+                    roomJoined = true;
+                    admitting = false;
+                    roomError.textContent = '';
                     myRoomId = msg.roomId;
-                    localDisplayName = localDisplayName || membership?.displayName || 'Guest';
+                    localDisplayName = localDisplayName || membership?.displayName || pendingGuest?.displayName || 'Guest';
                     membership = { roomId: myRoomId, displayName: localDisplayName, resumeToken: msg.resumeToken };
-                    sessionStorage.setItem('roomMembership', JSON.stringify(membership));
+                    pendingGuest = null;
+                    tabState('roomMembership', JSON.stringify(membership));
                     authority(msg.hostId, msg.hostEpoch);
                     elements.roomDisplay.textContent = 'Room: ' + myRoomId + (isHost ? ' (Host)' : ' (Guest)');
                     elements.roomSetupModal.classList.add('hidden');
@@ -335,12 +391,29 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
                         awaitingCommit.delete(msg.messageId);
                         addChatMessage('System','State was not saved: '+msg.code);
                     }
-                    document.getElementById('roomError').textContent = roomErrorMessage(msg.code);
-                    if (['UNKNOWN_ROOM', 'INVALID_RESUME', 'ROOM_FULL'].includes(msg.code) && membership) {
-                        sessionStorage.setItem('admissionError', msg.code);
-                        forgetMembership();
-                        location.reload();
+                    if (admitting) {
+                        // Only a rejected resume may fall back to an ordinary
+                        // guest admission. The server still validates the invite,
+                        // room capacity and expiry. Do not loop on rejection.
+                        if (msg.code === 'INVALID_RESUME' && membership?.resumeToken) {
+                            const {roomId, displayName} = membership;
+                            const inviteToken = inviteFor(roomId);
+                            if (inviteToken) {
+                                forgetMembership();
+                                pendingGuest = {roomId, displayName, inviteToken};
+                                admit(pendingGuest);
+                                break;
+                            }
+                        }
+                        if (myRoomId) return returnToLobby(msg.code);
+                        if (membership) forgetMembership();
+                        pendingGuest = null;
+                        admitting = false;
+                        socket.confirmed();
+                        elements.hostBtn.disabled = elements.guestBtn.disabled = false;
+                        elements.roomDisplay.textContent = 'Room: Not Connected';
                     }
+                    roomError.textContent = roomErrorMessage(msg.code);
                     break;
                 case 'ROOM_PEERS':
                     authority(msg.hostId, msg.hostEpoch);
@@ -379,6 +452,15 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
             }
         }
     });
+    function retryConnection() {
+        if (leavingRoom || socket.readyState !== WebSocket.CLOSED) return;
+        retryLobby.classList.add('hidden');
+        retryRoom.classList.add('hidden');
+        roomError.textContent = elements.roomDisplay.textContent = 'Reconnecting to room server...';
+        socket.retry();
+    }
+    window.addEventListener('online', retryConnection);
+    retryLobby.onclick = retryRoom.onclick = retryConnection;
     socket.connect();
 
     // This is a diagnostic only. Never use reported counts as piece ownership.
@@ -452,7 +534,8 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
 
         // Trickle ICE Candidates
         pc.onicecandidate = (event) => {
-            if (swarmPeers.get(peerId) === peerRecord && event.candidate && socket.readyState === WebSocket.OPEN) {
+            if (roomJoined && swarmPeers.get(peerId) === peerRecord && event.candidate && socket.readyState === WebSocket.OPEN) {
+                if (event.candidate.type === 'relay') peerRecord.relaySeen = true;
                 socket.send(JSON.stringify({
                     type: 'SIGNAL', version: 1, roomId: myRoomId, target: peerId,
                     payload: { ice: event.candidate }
@@ -464,7 +547,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
             console.log(`[ICE] ${peerId} connection state:`, pc.iceConnectionState);
             if (swarmPeers.get(peerId) !== peerRecord) return;
             if (pc.iceConnectionState === 'disconnected') {
-                peerRecord.connectionType = 'Reconnecting';
+                peerRecord.connectionType = 'Reconnecting media';
                 updatePeerDiagnosticsTable();
                 if (!peerRecord.disconnectTimer) {
                     peerRecord.disconnectTimer = setTimeout(() => {
@@ -522,7 +605,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
             pc.onnegotiationneeded = async () => {
                 try {
                     await pc.setLocalDescription(await pc.createOffer());
-                    if (socket.readyState === WebSocket.OPEN && swarmPeers.get(peerId) === peerRecord) {
+                    if (roomJoined && socket.readyState === WebSocket.OPEN && swarmPeers.get(peerId) === peerRecord) {
                         socket.send(JSON.stringify({ type: 'SIGNAL', version: 1, roomId: myRoomId, target: peerId, payload: { offer: pc.localDescription } }));
                     }
                 } catch (error) {
@@ -549,11 +632,11 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
 
     function schedulePeerReconnect(peerId) {
         const peerRecord = swarmPeers.get(peerId);
-        if (!peerRecord || peerRecord.reconnectTimer) return;
+        if (!roomJoined || !peerRecord || peerRecord.reconnectTimer) return;
         peerRecord.reconnectTimer = setTimeout(() => {
             peerRecord.reconnectTimer = null;
             const current = swarmPeers.get(peerId);
-            if (current !== peerRecord) return;
+            if (!roomJoined || current !== peerRecord) return;
             const isHealthy = current.ready && isPeerHealthy(current) && current.control?.readyState === 'open';
             if (isHealthy) return;
             rebuildPeerConnection(peerId);
@@ -562,9 +645,11 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
 
     function rebuildPeerConnection(peerId) {
         const oldRecord = swarmPeers.get(peerId);
-        if (!oldRecord) return;
+        if (!roomJoined || !oldRecord) return;
         if ((oldRecord.rebuilds || 0) >= 3) {
-            oldRecord.connectionType = 'Transfer unavailable. Rejoin to retry.';
+            oldRecord.connectionType = oldRecord.relaySeen
+                ? 'Media link failed. Rejoin to retry.'
+                : 'No media route or TURN relay. Try another network and rejoin.';
             updatePeerDiagnosticsTable();
             return;
         }
@@ -592,7 +677,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         freshRecord.bytesReceived = bytesReceived;
         freshRecord.chunksSeeded = chunksSeeded;
 
-        freshRecord.connectionType = 'Reconnecting';
+        freshRecord.connectionType = 'Reconnecting media (' + freshRecord.rebuilds + '/3)';
         updatePeerDiagnosticsTable();
 
         if (!isInitiator && socket && socket.readyState === WebSocket.OPEN) {
@@ -636,7 +721,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
             await pc.setRemoteDescription(new RTCSessionDescription(payload.offer));
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
-            if (socket && socket.readyState === WebSocket.OPEN) {
+            if (roomJoined && swarmPeers.get(fromPeerId) === peerRecord && socket.readyState === WebSocket.OPEN) {
                 socket.send(JSON.stringify({ type: 'SIGNAL', version: 1, roomId: myRoomId, target: fromPeerId, payload: { answer: pc.localDescription } }));
             }
         } else if (payload.answer) {
@@ -644,6 +729,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
                 await pc.setRemoteDescription(new RTCSessionDescription(payload.answer));
             }
         } else if (payload.ice) {
+            if (payload.ice.candidate.includes(' typ relay ')) peerRecord.relaySeen = true;
             if (!pc.remoteDescription) {
                 if (peerRecord.pendingCandidates.length < 128) peerRecord.pendingCandidates.push(payload.ice);
                 return;
@@ -1722,7 +1808,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
             tr.innerHTML = `
                 <td style="font-family: monospace;">${escapeHtml(peer.displayName)} (${peer.role})${peer.progress && peer.progress.mediaId===fileMetadata?.mediaId ?
                     ' - '+(peer.progress.value.bufferedMs/1000).toFixed(1)+' s buffered' : ''}</td>
-                <td><span class="badge ${peer.connectionType.includes('Direct') ? 'badge-direct' : 'badge-relay'}">${peer.connectionType}</span></td>
+                <td><span class="badge ${peer.connectionType.includes('Direct') ? 'badge-direct' : 'badge-relay'}">${roomJoined ? peer.connectionType : 'Waiting for room server'}</span></td>
                 <td>${chunksHeld}/${totalChunksExpected || '?'}</td>
                 <td>${sentMb} / ${recvMb}</td>
                 <td>${peer.chunksSeeded}</td>
@@ -1779,16 +1865,18 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         const roomId = elements.roomIdInput.value.trim() || undefined;
         localDisplayName = elements.displayNameInput.value.trim() || (role === 'host' ? 'Host' : 'Guest');
 
-        if (socket.readyState === WebSocket.OPEN) {
-            socket.send(JSON.stringify({
-                type: role === 'host' ? 'CREATE_ROOM' : 'JOIN_ROOM',
-                version: 1, roomId,
-                inviteToken: role === 'guest' ? new URLSearchParams(location.hash.slice(1)).get('invite') || undefined : undefined,
-                displayName: localDisplayName
-            }));
-        } else {
-            alert('Connecting to signaling server... Please retry in a moment.');
+        if (admitting || roomJoined) return;
+        const details = {roomId, displayName: localDisplayName};
+        if (role === 'guest') {
+            details.inviteToken = inviteFor(roomId);
+            if (!details.inviteToken) {
+                roomError.textContent = roomErrorMessage('INVALID_INVITE');
+                return;
+            }
+            pendingGuest = details;
         }
+        if (socket.readyState === WebSocket.OPEN) admit(details, role === 'host');
+        else retryConnection();
     }
 
     if (elements.hostBtn) elements.hostBtn.onclick = () => joinRoom('host');
@@ -1805,7 +1893,10 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         leavingRoom = true;
         forgetMembership();
         authority(null);
-        if (!socket.send({ type: 'LEAVE_ROOM', version: 1, roomId: myRoomId })) location.replace(location.pathname);
+        if (!roomJoined || !socket.send({ type: 'LEAVE_ROOM', version: 1, roomId: myRoomId })) {
+            socket.close();
+            location.replace(location.pathname);
+        }
     };
 
     // Check URL search params for auto-room fill
@@ -1829,7 +1920,7 @@ import { escapeHtml, formatBytes, roomErrorMessage } from './ui.js';
         const text = elements.chatInput.value.trim();
         if (!text) return;
 
-        if (socket.readyState === WebSocket.OPEN) {
+        if (roomJoined && socket.readyState === WebSocket.OPEN) {
             if (durable({type:'ROOM_CHAT',text})) elements.chatInput.value = '';
         }
     }

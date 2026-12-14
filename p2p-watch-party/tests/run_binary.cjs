@@ -41,9 +41,10 @@ async function chrome() {
 async function main() {
     server.listen(0,'127.0.0.1');
     await once(server,'listening');
-    const target = process.argv.includes('--progressive') && process.env.PLAYBACK_ORIGIN;
+    const target = process.argv.includes('--join') ? process.env.JOIN_ORIGIN :
+        process.argv.includes('--progressive') && process.env.PLAYBACK_ORIGIN;
     const args = [target || 'http://127.0.0.1:'+server.address().port, await chrome(), await chrome()];
-    const suite=['overflow','network','recovery','performance','soak','startup','progressive','sync','large','eight','swarm'].find(s=>process.argv.includes('--'+s));
+    const suite=['join','overflow','network','recovery','performance','soak','startup','progressive','sync','large','eight','swarm'].find(s=>process.argv.includes('--'+s));
     if (suite==='performance') args.push(process.env.TEST_MB||'100',...browsers.map(b=>b.proc.pid));
     if (suite==='overflow') args.push(await chrome());
     if (suite==='swarm') args.push(await chrome(),await chrome());
