@@ -211,6 +211,13 @@ async function main() {
         console.log(variant,'presented frames',after.frames-before.frames,'time',after.time,'chunks',after.owned,total);
         await host.read('hostPlayback.click()',true);
     }
+    if(process.env.UNSUPPORTED_MP4) {
+        const previous=await guest.read('localVideo.currentSrc');
+        await select(host,process.env.UNSUPPORTED_MP4);
+        await waitFor(()=>host.read("fileInfoText.textContent.includes('could not decode')"));
+        assert.equal(await guest.read('localVideo.currentSrc'),previous);
+        console.log('Unsupported video rejected by host probe');
+    }
     await host.read(`const dt=new DataTransfer();dt.items.add(new File(['broken'],'broken.mp4',{type:'video/mp4'}));
         videoFilePicker.files=dt.files;videoFilePicker.dispatchEvent(new Event('change'))`);
     await waitFor(()=>host.read("fileInfoText.textContent.includes('Unsupported format')"));

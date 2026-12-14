@@ -26,9 +26,11 @@ export async function probeStream(url,meta,store,signal) {
     }
     const bytes=new Uint8Array(await response.arrayBuffer());
     if (bytes.length!==end-start+1) throw invalid();
+    let piece;
     for (let i=0;i<bytes.length;i++) {
         const pos=start+i;
-        if (bytes[i]!==new Uint8Array(store.get(Math.floor(pos/CHUNK_SIZE)))[pos%CHUNK_SIZE])
+        if (!piece || pos%CHUNK_SIZE===0) piece=new Uint8Array(await store.read(Math.floor(pos/CHUNK_SIZE)));
+        if (bytes[i]!==piece[pos%CHUNK_SIZE])
             throw invalid();
     }
     if (meta.movie && String.fromCharCode(...bytes.slice(4,8))!=='moov')
@@ -38,7 +40,7 @@ export async function probeStream(url,meta,store,signal) {
 export function playerStream(store, schedule) {
     const pending = new Map();
     let meta, session, registration, cursor = 0, failedRead=null;
-    let readNumber=0, probe;
+    let readNumber=0, failedOrder=0, probe;
     const worker = window.isSecureContext && navigator.serviceWorker;
     function connect() {
         if (!worker) throw Error('Open the HTTPS invite or localhost to enable progressive playback.');
@@ -53,7 +55,10 @@ export function playerStream(store, schedule) {
             const port = event.ports[0];
             if (message?.type !== 'STREAM_READ' || !port) return;
             const {index} = message;
+            let finished=false;
             function finish(value) {
+                if (finished) return;
+                finished=true;
                 clearTimeout(pending.get(port)?.timer);
                 pending.delete(port);
                 if (value !== undefined) port.postMessage(value);
@@ -68,10 +73,11 @@ export function playerStream(store, schedule) {
                 cursor = index;
                 if (!store.hasPayload(index) || index % 8 === 0) schedule();
             }
-            if (store.hasPayload(index)) return finish(store.get(index));
+            if (store.get(index)) return finish(store.get(index));
             if (pending.size >= 64) return finish(null);
             function expire(value) {
-                if (order && order===readNumber && session===message.session && !store.hasPayload(index)) {
+                if (!finished && order>failedOrder && session===message.session && !store.hasPayload(index)) {
+                    failedOrder=order;
                     failedRead=index;
                     schedule();
                 }
@@ -79,14 +85,21 @@ export function playerStream(store, schedule) {
             }
             port.onmessage = ({data}) => data==='timeout' ? expire() : finish();
             pending.set(port, {index,finish,order,timer:setTimeout(() => expire(null),16000)});
-            schedule();
+            if (store.hasPayload(index)) {
+                const job=message.playback ? store.playback(index) : store.read(index);
+                job.then(bytes=>{
+                    if (finished || session!==message.session) return;
+                    if (bytes) finish(bytes);
+                    else schedule();
+                });
+            } else schedule();
         });
     }
 
     function clear() {
         probe?.abort();
         meta = session = null;
-        cursor = readNumber = 0;
+        cursor = readNumber = failedOrder = 0;
         failedRead=null;
         for (const {finish} of pending.values()) finish({stale:true});
     }
@@ -135,8 +148,12 @@ export function playerStream(store, schedule) {
         attach, clear,
         cursor:() => cursor,
         failed:()=>failedRead,
+        awaiting:()=>[...pending.values()].some(item=>item.order>0),
+        presented() {
+            if (failedRead!==null && store.hasPayload(failedRead)) failedRead=null;
+        },
         wanted:() => {
-            const reads=[...pending.values()].sort((a,b)=>b.order-a.order).map(item=>item.index);
+            const reads=[...pending.values()].filter(item=>!store.hasPayload(item.index)).sort((a,b)=>b.order-a.order).map(item=>item.index);
             if (failedRead!==null && !store.hasPayload(failedRead)) reads.unshift(failedRead);
             return [...new Set(reads)];
         },
@@ -173,9 +190,9 @@ export async function movieIndex(file, signal) {
     return movie;
 }
 
-export async function checkMp4(file, signal) {
+export async function checkMp4(file, signal, index) {
     if (!/\.mp4$/i.test(file.name)) throw Error('Unsupported format. Select an MP4 video.');
-    const movie = await movieIndex(file, signal);
+    const movie = index ?? await movieIndex(file, signal);
     const probe = document.createElement('video');
     const unsupported = () => Error('Unsupported format. This browser could not decode the video. Try H.264 MP4 with optional AAC audio.');
     if (!probe.canPlayType('video/mp4')) throw unsupported();

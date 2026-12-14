@@ -22,7 +22,9 @@ function shape(socket){
         if(++packets%100===0){dropped++;return}
         const now=performance.now();
         next=Math.max(next,now)+data.length*1000/160000;
-        setTimeout(forward,next-now+40);
+        // Repeating delay variation on real relay datagrams. No packet fabrication.
+        const variation=process.env.TEST_JITTER ? (Math.floor(packets/64)%5-2)*5 : 0;
+        setTimeout(forward,next-now+40+variation);
     });
 }
 async function main(){

@@ -1,4 +1,46 @@
 export class ChunkScheduler {
+    // Only missing pieces with an advertised owner enter this index. Each
+    // source has its own buckets so a saturated rare owner cannot hide work.
+    reset() {
+        this.owners=new Map();
+        this.buckets=new Map();
+    }
+
+    offer(peer,index) {
+        if (!this.owners) this.reset();
+        let owners=this.owners.get(index);
+        if (!owners) this.owners.set(index,owners=new Set());
+        if (owners.has(peer)) return;
+        if (!this.buckets.has(peer)) this.buckets.set(peer,[]);
+        this.move(index,owners,peer,true);
+    }
+
+    move(index,owners,peer,add) {
+        for (const p of owners) this.buckets.get(p)[owners.size].delete(index);
+        if (add) owners.add(peer);
+        else owners.delete(peer);
+        if (!owners.size) this.owners.delete(index);
+        for (const p of owners) (this.buckets.get(p)[owners.size]??=new Set()).add(index);
+    }
+
+    withdraw(peer,index) {
+        const owners=this.owners?.get(index);
+        if (owners?.has(peer)) this.move(index,owners,peer,false);
+    }
+
+    disconnect(peer) {
+        if (!this.buckets?.has(peer)) return;
+        for (const i of peer.hasChunks) this.withdraw(peer,i);
+        this.buckets.delete(peer);
+    }
+
+    complete(index) {
+        const owners=this.owners?.get(index);
+        if (!owners) return;
+        for (const p of owners) this.buckets.get(p)[owners.size].delete(index);
+        this.owners.delete(index);
+    }
+
     // Use the actual read cursor for variable bitrate files. Average bitrate
     // only estimates deadlines beyond that point, never the requested bytes.
     deadlines({cursor,total,duration,rate,buffered,lead=6}) {
@@ -30,31 +72,52 @@ export class ChunkScheduler {
             for (let i=start;i<end;i++) add(i);
         }
 
+        // An estimated seek band follows real worker demand. A VBR seek
+        // becomes exact as soon as the browser asks for its sample range.
+        if (Number.isInteger(deadlines.seek)) {
+            const end=Math.min(total,deadlines.seek+Math.min(128,deadlines.band));
+            for (let i=deadlines.seek;i<end;i++) add(i);
+        }
+
         // Global rarity includes skipped ranges. Keep candidates per source
         // so a busy sole owner cannot hide usable pieces from another peer.
-        // With one receiver and one source all available pieces are equally rare.
-        if (width===1 && sources.length===1) {
+        // Legacy single-source callers may supply only a contiguous prefix.
+        if (!this.owners && width===1 && sources.length===1 && !sources[0].hasChunks) {
             for (let i=prefix;i<total && order.size<24;i++) add(i);
             return [...order];
         }
-        const buckets=Array.from({length:sources.length+1},()=>[[],[]]);
-        const counts=new Uint16Array(sources.length);
-        for (const i of order) sources.forEach((p,k)=>{ if (p.hasChunks.has(i)) counts[k]++; });
-        const covered = () => sources.every((p,k)=>counts[k]>=24 ||
-            p.inflight?.size>=Math.floor(p.windowSize));
-        if (covered()) return [...order];
-        for (let i=prefix;i<total;i++) {
-            if (order.has(i) || !eligible(i)) continue;
-            let rarity=0;
-            for (const p of sources) if (p.hasChunks.has(i)) rarity++;
-            if (rarity) buckets[rarity][i%width===lane?0:1].push(i);
+        // Standalone callers can supply a snapshot. The live app calls
+        // reset on media change and streams inventory deltas via offer.
+        if (!this.owners) {
+            this.reset();
+            for (const peer of sources) for (const i of peer.hasChunks) this.offer(peer,i);
         }
-        for (const bucket of buckets) for (const group of bucket) for (const i of group) {
-            if (!sources.some((p,k)=>counts[k]<24 && p.hasChunks.has(i))) continue;
-            order.add(i);
-            sources.forEach((p,k)=>{ if (p.hasChunks.has(i)) counts[k]++; });
-            if (covered()) return [...order];
+        const candidates=[];
+        for (const peer of sources) {
+            if (peer.inflight?.size>=Math.floor(peer.windowSize)) continue;
+            const groups=this.buckets.get(peer);
+            if (!groups) continue;
+            let budget=24;
+            for (let rarity=1;rarity<groups.length && budget;rarity++) {
+                const bucket=groups[rarity];
+                if (!bucket?.size) continue;
+                // Examine a bounded window. Rotate blocked entries rather
+                // than scanning the entire file on every completion.
+                let remaining=Math.min(bucket.size,96);
+                for (const i of bucket) {
+                    if (remaining--===0) break;
+                    if (order.has(i) || !eligible(i)) {
+                        bucket.delete(i);
+                        bucket.add(i);
+                        continue;
+                    }
+                    candidates.push({i,rarity,other:Number(i%width!==lane)});
+                    if (!--budget) break;
+                }
+            }
         }
+        candidates.sort((a,b)=>a.rarity-b.rarity || a.other-b.other);
+        for (const c of candidates) order.add(c.i);
         return [...order];
     }
 
@@ -73,9 +136,11 @@ export class ChunkScheduler {
         const pool = fresh.length ? fresh : available;
         const cost = peer => {
             const penalty = peer.slowUntil > now ? 10 : 0;
-            const latency = Math.min(4,estimate(peer)/500);
-            const upload = peer.peerId === hostId && !urgent ? 1.25 : 0;
-            return penalty + latency + upload + peer.inflight.size/peer.windowSize;
+            const latency = estimate(peer);
+            // Prefer a seed when delivery estimates are close. Never give a
+            // slow guest a fixed head start over a much faster host.
+            const upload = peer.peerId === hostId && !urgent ? 1.15 : 1;
+            return penalty*500 + latency*upload*(1+0.1*peer.inflight.size/peer.windowSize);
         };
         return pool.sort((a,b)=>cost(a)-cost(b))[0];
     }

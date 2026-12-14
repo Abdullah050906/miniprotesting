@@ -87,9 +87,12 @@ async function run(count,loss=false){
         await p.join(room,'Peer'+i,i?'guest':'host');
         return p;
     }
-    const h=await join(0),first=await join(1);
+    const h=await join(0);
+    const together=!loss && process.env.TEST_SIMULTANEOUS;
+    const first=together ? (await Promise.all(Array.from({length:count-1},(_,i)=>join(i+1))))[0] : await join(1);
     if(loss)await join(2);
     const start=starts[1]=Date.now();
+    if (together) starts.fill(start,1);
     await select(h);
     if(loss){
         const last=peers[2];
@@ -110,7 +113,7 @@ async function run(count,loss=false){
         await waitFor(()=>first.read('localVideo.readyState>=3'));
         await h.read('hostPlayback.click()',true);
         await waitFor(()=>first.read('localVideo.currentTime>2 && !localVideo.paused'));
-        await Promise.all(Array.from({length:count-2},(_,i)=>join(i+2)));
+        if (!together) await Promise.all(Array.from({length:count-2},(_,i)=>join(i+2)));
         const read=expr=>Promise.all(peers.map(p=>p.read(expr)));
         await waitFor(async()=>{
             const times=await read('localVideo.paused ? -1 : localVideo.currentTime');
@@ -123,7 +126,8 @@ async function run(count,loss=false){
         const host=after[0].sent,guest=after.slice(1).reduce((s,m)=>s+m.sent,0);
         const extra=host+guest-source.length*(count-1);
         const frames=after.map((m,i)=>m.frames-before[i].frames);
-        console.log({count,host,guest,senders:after.map(m=>m.sent),extra,frames,stalls:after.map(m=>m.stalls),
+        const elapsed=Math.max(...after.slice(1).map(m=>m.done))-start;
+        console.log({count,host,guest,roomMBps:after.map((m,i)=>[m.sent/elapsed/1000,i?source.length/elapsed/1000:0]),senders:after.map(m=>m.sent),extra,frames,stalls:after.map(m=>m.stalls),
             guestMs:after.slice(1).map((m,i)=>m.done-starts[i+1]),
             elapsedMs:Math.max(...after.slice(1).map(m=>m.done))-start});
         assert.ok(guest>0 && extra>=0);

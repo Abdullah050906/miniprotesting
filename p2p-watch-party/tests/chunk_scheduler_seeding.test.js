@@ -97,7 +97,7 @@ class SwarmScheduler {
 
 test('BitTorrent-Style Swarm Scheduler & Seeding Tests', async (t) => {
     const integrity = await import(moduleDataUrl('public/js/chunk-integrity.js'));
-    const storeModule = await import(moduleDataUrl('public/js/chunk-store.js'));
+    const storeModule = await import('../public/js/chunk-store.js');
     const computeAdler32 = integrity.computeAdler32;
     const ChunkStore = storeModule.ChunkStore;
 

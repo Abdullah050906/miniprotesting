@@ -30,7 +30,7 @@ export async function sha256(buffer) {
     return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
 }
 
-export async function prepareFile(file, signal) {
+export async function prepareFile(file, signal, movie) {
     const meta = {
         mediaId: crypto.randomUUID(), name: file.name, size: file.size,
         type: file.type || (/\.mp4$/i.test(file.name) ? 'video/mp4' :
@@ -41,21 +41,33 @@ export async function prepareFile(file, signal) {
     // Two bounded read lanes overlap disk I/O and WebCrypto without exposing
     // an incomplete manifest. Views avoid an extra copy of each piece.
     const hashes=new Array(meta.totalChunks);
-    const batch=32;
-    let next=0;
+    // One file read per manifest page. Limit simultaneous digests to the
+    // previous 32 per lane regardless of the page size.
+    const batch=PAGE;
+    const blocks=new Set([0]);
+    if (movie) {
+        const span=batch*CHUNK_SIZE;
+        for (let i=Math.floor(movie.offset/span);i*span<movie.offset+movie.size;i++)
+            blocks.add(i*batch);
+    }
+    for (let i=0;i<meta.totalChunks;i+=batch) blocks.add(i);
+    const order=blocks.values();
     async function lane() {
-        while (next<meta.totalChunks) {
+        for (let item=order.next();!item.done;item=order.next()) {
             signal?.throwIfAborted();
-            const start=next;
-            next+=batch;
+            const start=item.value;
             const end=Math.min(start+batch,meta.totalChunks);
             const stop=Math.min(end*CHUNK_SIZE,meta.size);
             const block=await file.slice(start*CHUNK_SIZE,stop).arrayBuffer();
             if (block.byteLength!==stop-start*CHUNK_SIZE) throw Error('File changed while hashing');
             signal?.throwIfAborted();
-            await Promise.all(Array.from({length:end-start},async(_,i)=>{
-                hashes[start+i]=await sha256(new Uint8Array(block,i*CHUNK_SIZE,lengthAt(meta,start+i)));
-            }));
+            for (let base=start;base<end;base+=32) {
+                signal?.throwIfAborted();
+                await Promise.all(Array.from({length:Math.min(32,end-base)},async(_,i)=>{
+                    const index=base+i;
+                    hashes[index]=await sha256(new Uint8Array(block,(index-start)*CHUNK_SIZE,lengthAt(meta,index)));
+                }));
+            }
         }
     }
     await Promise.all([lane(),lane()]);
@@ -96,11 +108,12 @@ export class HostReader {
 export function frames({mediaId, requestId, index}, buffer, limit) {
     const payload=buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
     const result = [];
+    const identity=encoder.encode(mediaId);
     if (limit <= HEADER) throw RangeError('SCTP message limit too small');
     for (let offset = 0; offset < buffer.byteLength; offset += limit - HEADER) {
         const length = Math.min(limit - HEADER, buffer.byteLength - offset);
         const data = new Uint8Array(HEADER + length);
-        data.set(encoder.encode(mediaId));
+        data.set(identity);
         const view = new DataView(data.buffer);
         view.setUint32(36, requestId);
         view.setUint32(40, index);
@@ -136,6 +149,21 @@ export async function receiveFrame(meta, hashes, pending, data) {
     const valid = await sha256(req.bytes) === hashes[index];
     if (pending.get(index) !== req) return;
     return {index, buffer: valid ? req.bytes.buffer : null};
+}
+
+// Preserve page boundaries and immutable digest order while publishing
+// initialization and estimated current-playback hashes first.
+export function hashOrder(meta,position,duration) {
+    const pages=new Set([0]);
+    if (meta.movie) {
+        const span=PAGE*CHUNK_SIZE;
+        for (let i=Math.floor(meta.movie.offset/span);i*span<meta.movie.offset+meta.movie.size;i++)
+            pages.add(i*PAGE);
+    }
+    if (position>0 && position<duration && Number.isFinite(duration))
+        pages.add(PAGE*Math.floor(meta.totalChunks*position/duration/PAGE));
+    for (let i=0;i<meta.totalChunks;i+=PAGE) pages.add(i);
+    return [...pages];
 }
 
 export class BulkQueue {

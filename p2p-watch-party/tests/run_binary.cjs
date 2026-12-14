@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {once} = require('node:events');
 const {setTimeout:delay} = require('node:timers/promises');
-const {server,wss,database} = require('../server/index');
+const {server,wss,database} = require(process.env.TEST_SERVER_PATH || '../server/index');
 const browsers = [];
 async function chrome() {
     const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'bulk-test-'));
@@ -43,8 +43,9 @@ async function main() {
     await once(server,'listening');
     const target = process.argv.includes('--progressive') && process.env.PLAYBACK_ORIGIN;
     const args = [target || 'http://127.0.0.1:'+server.address().port, await chrome(), await chrome()];
-    const suite=['network','recovery','performance','soak','startup','progressive','sync','large','eight','swarm'].find(s=>process.argv.includes('--'+s));
+    const suite=['overflow','network','recovery','performance','soak','startup','progressive','sync','large','eight','swarm'].find(s=>process.argv.includes('--'+s));
     if (suite==='performance') args.push(process.env.TEST_MB||'100',...browsers.map(b=>b.proc.pid));
+    if (suite==='overflow') args.push(await chrome());
     if (suite==='swarm') args.push(await chrome(),await chrome());
     const tests=suite ? ['browser_'+suite+'.cjs'] : ['browser_binary.cjs','browser_rooms.cjs'];
     for (const test of tests) {

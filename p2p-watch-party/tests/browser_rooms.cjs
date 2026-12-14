@@ -27,7 +27,7 @@ async function tab(path = '/', pageOrigin = origin, debug = debuggerUrl) {
             browser.send(JSON.stringify({id, method, params}));
         });
     }
-    const {browserContextId} = await control('Target.createBrowserContext', {disposeOnDetach:true});
+    const {browserContextId} = process.env.DISK_PROFILE==='1' ? {} : await control('Target.createBrowserContext', {disposeOnDetach:true});
     await control('Browser.grantPermissions', {origin:pageOrigin, browserContextId, permissions:['clipboardReadWrite','clipboardSanitizedWrite']});
     const {targetId} = await control('Target.createTarget', {url:'about:blank', browserContextId});
     const target = (await (await fetch(debug + '/json/list')).json()).find(t => t.id === targetId);
@@ -109,7 +109,8 @@ async function tab(path = '/', pageOrigin = origin, debug = debuggerUrl) {
         async close() {
             if (!ws || ws.readyState !== 1) return;
             ws.close();
-            await control('Target.disposeBrowserContext', {browserContextId});
+            if(browserContextId)await control('Target.disposeBrowserContext', {browserContextId});
+            else await control('Target.closeTarget',{targetId});
             browser.close();
         }
     };

@@ -157,3 +157,5 @@ T04 through T07 and T13 now cover server clock exchange, authority, media-bound 
 Guest playback recovery and verified initialization tested locally. Original device MIME diagnosis remains open. See USER_PLAYBACK_FAILURE_REPORT.md.
 
 Verified host seek after guest network failure in two Chrome processes. Physical guest diagnosis remains open.
+
+2026-12-14 - Large-video delivery on large-video-delivery has partial acceptance. Indexed scheduling, verified cold seeding, demand recovery and real-browser comparisons are covered in [LARGE_VIDEO_PERFORMANCE_RESULTS.md](LARGE_VIDEO_PERFORMANCE_RESULTS.md). Open items include slower full transfers, storage-limited sessions, a full EOF repeat after grouped I/O, physical WAN tests and the original device's MIME error.
